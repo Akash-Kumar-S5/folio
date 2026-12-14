@@ -1,4 +1,4 @@
-//! LANE HOME (agy). Home screen: hero, drop zone, open button, recent files, tools grid.
+//! App start screen: open a PDF to edit, with recents and secondary tools.
 use crate::{
     app::{FolioApp, Navigate},
     catalog::{ToolGroup, ToolKind},
@@ -338,6 +338,7 @@ pub struct HomeView {
     recent: Vec<RecentEntry>,
     banner_error: Option<SharedString>,
     picker_task: Option<Task<()>>,
+    show_more_tools: bool,
 }
 
 impl HomeView {
@@ -347,6 +348,7 @@ impl HomeView {
             recent: load_recent_files(),
             banner_error: None,
             picker_task: None,
+            show_more_tools: false,
         }
     }
 
@@ -388,10 +390,7 @@ impl HomeView {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
         if !is_pdf {
-            self.banner_error = Some(
-                "Please choose a .pdf file to open in the Editor, or drop files onto a conversion tool below."
-                    .into(),
-            );
+            self.banner_error = Some("Please choose a PDF file to edit.".into());
             cx.notify();
             return;
         }
@@ -413,10 +412,7 @@ impl HomeView {
         if let Some(first) = pdfs.into_iter().next() {
             self.open_pdf_in_editor(first, false, window, cx);
         } else {
-            self.banner_error = Some(
-                "Drop a .pdf file here to edit it, or drop Word/image/office files onto a Convert card below."
-                    .into(),
-            );
+            self.banner_error = Some("Drop a PDF file here to edit it.".into());
             cx.notify();
         }
     }
@@ -445,9 +441,7 @@ impl HomeView {
         let mut accepted = filter_accepted_files(paths.paths(), kind.accepts());
         if accepted.is_empty() {
             let exts = kind.accepts().join(", ");
-            self.banner_error = Some(
-                format!("{} accepts: .{exts}", kind.title()).into(),
-            );
+            self.banner_error = Some(format!("{} accepts: .{exts}", kind.title()).into());
             cx.notify();
             return;
         }
@@ -534,7 +528,7 @@ impl HomeView {
                             .border_color(theme::border())
                             .text_xs()
                             .text_color(theme::ink_muted())
-                            .child("100% offline · Native macOS PDF toolkit"),
+                                    .child("PDF editing on your Mac"),
                     ),
             )
             .child(
@@ -547,14 +541,14 @@ impl HomeView {
                             .text_3xl()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(theme::ink())
-                            .child("Edit any PDF, right on your Mac"),
+                            .child("Open a PDF to edit"),
                     )
                     .child(
                         div()
                             .text_base()
                             .text_color(theme::ink_muted())
                             .child(
-                                "Edit text, sign documents, fill forms, convert formats, merge, split, and compress without uploading a single byte.",
+                                "Drop a PDF below or choose one from your files. Your document stays on this Mac.",
                             ),
                     ),
             )
@@ -607,13 +601,13 @@ impl HomeView {
                                     .text_base()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::ink())
-                                    .child("Drop a PDF here to open in the Editor"),
+                                    .child("Drop a PDF here to start editing"),
                             )
                             .child(
                                 div()
                                     .text_sm()
                                     .text_color(theme::ink_muted())
-                                    .child("Or drop files directly onto any tool card below"),
+                                    .child("Open it directly in Edit text mode"),
                             ),
                     )
                     .child(
@@ -635,7 +629,7 @@ impl HomeView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_pdf_picker(window, cx);
                             }))
-                            .child("Open PDF"),
+                            .child("Open"),
                     ),
             )
     }
@@ -825,13 +819,7 @@ impl HomeView {
                     .text_color(theme::ink_muted())
                     .child(title),
             )
-            .child(
-                div()
-                    .grid()
-                    .grid_cols(cols as u16)
-                    .gap_3()
-                    .children(cards),
-            )
+            .child(div().grid().grid_cols(cols as u16).gap_3().children(cards))
     }
 
     fn render_tool_card(&self, kind: ToolKind, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -852,6 +840,7 @@ impl HomeView {
 
         div()
             .id(("tool-card", kind as usize))
+            .debug_selector(move || format!("tool-card-{}", kind as usize).into())
             .p_4()
             .rounded(px(theme::RADIUS))
             .bg(theme::surface())
@@ -936,40 +925,53 @@ impl Render for HomeView {
             3
         };
 
-        div()
-            .size_full()
-            .bg(theme::bg())
-            .flex()
-            .flex_col()
-            .child(
-                div().flex_1().min_h_0().child(
-                    div()
-                        .id("home-scroll")
-                        .size_full()
-                        .overflow_y_scrollbar()
-                        .child(
-                            div()
-                                .w_full()
-                                .max_w(px(1080.))
-                                .mx_auto()
-                                .px_8()
-                                .py_7()
-                                .flex()
-                                .flex_col()
-                                .gap_7()
-                                .child(self.render_hero(cx))
-                                .when_some(self.banner_error.clone(), |this, err| {
-                                    this.child(
-                                        Alert::error("home-error", err).on_close(cx.listener(
-                                            |view, _, _, cx| {
-                                                view.banner_error = None;
-                                                cx.notify();
-                                            },
-                                        )),
-                                    )
-                                })
-                                .child(self.render_recent(cx))
-                                .child(self.render_tool_group(
+        div().size_full().bg(theme::bg()).flex().flex_col().child(
+            div().flex_1().min_h_0().child(
+                div()
+                    .id("home-scroll")
+                    .size_full()
+                    .overflow_y_scrollbar()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(1080.))
+                            .mx_auto()
+                            .px_8()
+                            .py_7()
+                            .flex()
+                            .flex_col()
+                            .gap_7()
+                            .child(self.render_hero(cx))
+                            .when_some(self.banner_error.clone(), |this, err| {
+                                this.child(Alert::error("home-error", err).on_close(cx.listener(
+                                    |view, _, _, cx| {
+                                        view.banner_error = None;
+                                        cx.notify();
+                                    },
+                                )))
+                            })
+                            .child(self.render_recent(cx))
+                            .child(
+                                div()
+                                    .id("more-tools-link")
+                                    .debug_selector(|| "more-tools-link".into())
+                                    .py_2()
+                                    .text_sm()
+                                    .text_color(theme::accent())
+                                    .cursor_pointer()
+                                    .hover(|style| style.opacity(0.78))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_more_tools = !this.show_more_tools;
+                                        cx.notify();
+                                    }))
+                                    .child(if self.show_more_tools {
+                                        "Hide more tools ↑"
+                                    } else {
+                                        "More tools ↓"
+                                    }),
+                            )
+                            .when(self.show_more_tools, |this| {
+                                this.child(self.render_tool_group(
                                     "EDIT & SIGN",
                                     ToolGroup::Edit,
                                     cols,
@@ -986,10 +988,11 @@ impl Render for HomeView {
                                     ToolGroup::Organize,
                                     cols,
                                     cx,
-                                )),
-                        ),
-                ),
-            )
+                                ))
+                            }),
+                    ),
+            ),
+        )
     }
 }
 
@@ -1025,11 +1028,11 @@ mod tests {
 
     #[gpui::test]
     fn hero_drop_pdf_navigates_to_editor(cx: &mut gpui::TestAppContext) {
-        use gpui::{AppContext as _, FileDropEvent};
+        use gpui::{AppContext as _, FileDropEvent, Modifiers};
         use gpui_component::Root;
 
-        let tmp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp/folio-home-tests");
+        let tmp_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/folio-home-tests");
         let _ = fs::create_dir_all(&tmp_dir);
         let recent_override = tmp_dir.join("recent.json");
         let _ = fs::remove_file(&recent_override);
@@ -1048,6 +1051,16 @@ mod tests {
         });
 
         cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("tool-card-0").is_none());
+        let more_tools = cx
+            .debug_bounds("more-tools-link")
+            .expect("More tools link should be visible");
+        cx.simulate_click(more_tools.center(), Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            cx.debug_bounds("tool-card-0").is_some(),
+            "More tools should reveal the secondary tool cards"
+        );
         let drop_bounds = cx
             .debug_bounds("hero-drop-zone")
             .expect("HomeView hero-drop-zone should be rendered");
@@ -1080,6 +1093,11 @@ mod tests {
         let entries = load_recent_files();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, sample_pdf);
+        cx.simulate_keystrokes("cmd-o");
+        assert!(
+            cx.did_prompt_for_paths(),
+            "Cmd+O should open the PDF picker"
+        );
         *test_recent_override().lock().unwrap() = None;
     }
 }

@@ -216,6 +216,20 @@ fn wide_font_fixture(source: &PathBuf, name: &str) -> PathBuf {
                 lopdf::Object::Integer(792),
             ]),
         );
+    // Producers clip to the original page (`0 0 612 792 re W n`); widen that
+    // clip too, or long replacements are drawn but clipped away.
+    for content_id in pdf.get_page_contents(page_id) {
+        if let Ok(stream) = pdf.get_object_mut(content_id).and_then(lopdf::Object::as_stream_mut) {
+            let data = stream.decompressed_content().unwrap_or_else(|_| stream.content.clone());
+            let (from, to) = (b"0 0 612 792 re".as_slice(), b"0 0 2400 792 re".as_slice());
+            if let Some(at) = data.windows(from.len()).position(|w| w == from) {
+                let mut widened = data[..at].to_vec();
+                widened.extend_from_slice(to);
+                widened.extend_from_slice(&data[at + from.len()..]);
+                stream.set_plain_content(widened);
+            }
+        }
+    }
     let path = scratch(name);
     pdf.save(&path).unwrap();
     path

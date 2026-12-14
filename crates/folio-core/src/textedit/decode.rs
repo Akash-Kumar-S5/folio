@@ -404,6 +404,11 @@ impl<'a> FontDecoder<'a> {
     }
 
     /// Advance used for characters with no known width.
+    /// True when the font dictionary carries real glyph widths (not std14).
+    pub(super) fn has_widths(&self) -> bool {
+        !self.widths.is_empty()
+    }
+
     pub(super) fn fallback_advance(&self) -> f32 {
         let known: Vec<f32> = self.widths.values().copied().filter(|w| *w > 0.0).collect();
         if known.is_empty() {

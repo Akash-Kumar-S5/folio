@@ -160,3 +160,24 @@ mod tests {
         );
     }
 }
+
+/// Encode `text` into one-byte codes of a simple font, using the base
+/// encoding for ASCII/MacRoman symbols and the font's /Differences for the
+/// codes `expand_simple_true_type_font` allocated.
+pub(super) fn encode_simple_font_text(
+    bytes: &[u8],
+    page_index: usize,
+    resource: &str,
+    text: &str,
+) -> Result<Vec<u8>> {
+    let pdf = lopdf::Document::load_mem(bytes)
+        .map_err(|error| FolioError::Other(format!("could not reopen expanded font PDF: {error}")))?;
+    let page_id = *pdf
+        .get_pages()
+        .values()
+        .nth(page_index)
+        .ok_or(FolioError::PageOutOfRange(page_index))?;
+    text.chars()
+        .map(|character| simple_font_code_for_pdf(&pdf, page_id, resource, character))
+        .collect()
+}

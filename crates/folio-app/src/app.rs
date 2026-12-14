@@ -1,16 +1,25 @@
 //! Root view and navigation. OWNED BY THE ORCHESTRATOR.
 //! Screens get a `WeakEntity<FolioApp>` and call `FolioApp::navigate`.
 use crate::{catalog::ToolKind, editor::EditorView, home::HomeView, theme, tools::ToolView};
-use gpui::{AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, WeakEntity, Window, div};
+use gpui::{
+    AppContext, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    PathPromptOptions, PromptLevel, Render, Styled, Subscription, WeakEntity, Window, div,
+};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
 pub enum Navigate {
     Home,
     /// Open a PDF in the editor. `sign_mode` starts with the signature tool selected.
-    OpenEditor { path: PathBuf, sign_mode: bool },
+    OpenEditor {
+        path: PathBuf,
+        sign_mode: bool,
+    },
     /// Open a batch tool panel, optionally pre-filled with files (e.g. dropped on its card).
-    OpenTool { kind: ToolKind, files: Vec<PathBuf> },
+    OpenTool {
+        kind: ToolKind,
+        files: Vec<PathBuf>,
+    },
 }
 
 pub enum Screen {
@@ -21,55 +30,300 @@ pub enum Screen {
 
 pub struct FolioApp {
     screen: Screen,
+    window_title: String,
+    editor_observer: Option<Subscription>,
 }
 
 impl FolioApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let weak = cx.entity().downgrade();
+        let close_weak = weak.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = close_weak.update(cx, |app, cx| app.request_close(window, cx));
+            false
+        });
+        window.set_window_title("Folio");
         // `folio file.pdf` opens the editor; `folio --sign file.pdf` opens it in sign mode.
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let sign_mode = args.iter().any(|a| a == "--sign");
-        if let Some(path) = args.iter().find(|a| !a.starts_with("--")).map(PathBuf::from) {
+        if let Some(path) = args
+            .iter()
+            .find(|a| !a.starts_with("--"))
+            .map(PathBuf::from)
+        {
             if path.is_file() {
-                let editor = cx.new(|cx| EditorView::new(weak, path, sign_mode, window, cx));
-                return Self { screen: Screen::Editor(editor) };
+                let title = document_title(&path, false);
+                window.set_window_title(&title);
+                let editor = cx.new(|cx| EditorView::new(weak, path, false, window, cx));
+                let mut app = Self {
+                    screen: Screen::Editor(editor),
+                    window_title: title,
+                    editor_observer: None,
+                };
+                let editor = match &app.screen {
+                    Screen::Editor(editor) => Some(editor.clone()),
+                    _ => None,
+                };
+                if let Some(editor) = editor {
+                    app.track_editor(&editor, cx);
+                }
+                return app;
             }
         }
         let home = cx.new(|cx| HomeView::new(weak, window, cx));
-        Self { screen: Screen::Home(home) }
+        Self {
+            screen: Screen::Home(home),
+            window_title: "Folio".into(),
+            editor_observer: None,
+        }
+    }
+
+    fn track_editor(&mut self, editor: &Entity<EditorView>, cx: &mut Context<Self>) {
+        let state = editor.read(cx);
+        self.window_title = document_title(state.path(), state.is_dirty());
+        self.editor_observer = Some(cx.observe(editor, |app, editor, cx| {
+            let state = editor.read(cx);
+            app.window_title = document_title(state.path(), state.is_dirty());
+            cx.notify();
+        }));
     }
 
     pub fn navigate(&mut self, to: Navigate, window: &mut Window, cx: &mut Context<Self>) {
         let weak: WeakEntity<FolioApp> = cx.entity().downgrade();
         self.screen = match to {
-            Navigate::Home => Screen::Home(cx.new(|cx| HomeView::new(weak, window, cx))),
+            Navigate::Home => {
+                window.set_window_title("Folio");
+                self.window_title = "Folio".into();
+                self.editor_observer = None;
+                Screen::Home(cx.new(|cx| HomeView::new(weak, window, cx)))
+            }
             Navigate::OpenEditor { path, sign_mode } => {
-                Screen::Editor(cx.new(|cx| EditorView::new(weak, path, sign_mode, window, cx)))
+                window.set_window_title(&document_title(&path, false));
+                let editor = cx.new(|cx| EditorView::new(weak, path, sign_mode, window, cx));
+                self.track_editor(&editor, cx);
+                Screen::Editor(editor)
             }
             Navigate::OpenTool { kind, files } => {
+                self.window_title = kind.title().into();
                 if kind.opens_editor() {
                     if let Some(path) = files.into_iter().next() {
                         let sign_mode = kind == ToolKind::Sign;
-                        Screen::Editor(cx.new(|cx| EditorView::new(weak, path, sign_mode, window, cx)))
+                        window.set_window_title(&document_title(&path, false));
+                        let editor =
+                            cx.new(|cx| EditorView::new(weak, path, sign_mode, window, cx));
+                        self.track_editor(&editor, cx);
+                        Screen::Editor(editor)
                     } else {
+                        self.editor_observer = None;
                         Screen::Tool(cx.new(|cx| ToolView::new(weak, kind, vec![], window, cx)))
                     }
                 } else {
+                    self.editor_observer = None;
                     Screen::Tool(cx.new(|cx| ToolView::new(weak, kind, files, window, cx)))
                 }
             }
         };
         cx.notify();
     }
+
+    pub fn open_pdf(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+        {
+            self.navigate(
+                Navigate::OpenEditor {
+                    path,
+                    sign_mode: false,
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn open_pdf_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open PDF to edit".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = answer.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            if !path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+            {
+                return;
+            }
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.navigate(
+                    Navigate::OpenEditor {
+                        path,
+                        sign_mode: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.platform && key.eq_ignore_ascii_case("o") {
+            self.open_pdf_picker(window, cx);
+            cx.stop_propagation();
+        } else if modifiers.platform
+            && (key.eq_ignore_ascii_case("w") || key.eq_ignore_ascii_case("q"))
+        {
+            self.request_close(window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = match &self.screen {
+            Screen::Editor(editor) => Some(editor.clone()),
+            Screen::Home(_) | Screen::Tool(_) => None,
+        };
+        let Some(editor) = editor else {
+            window.remove_window();
+            return;
+        };
+        if !editor.read(cx).is_dirty() {
+            window.remove_window();
+            return;
+        }
+
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Save changes before closing?",
+            Some("Your PDF has unsaved edits."),
+            &["Save", "Don’t Save", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(choice) = answer.await else {
+                return;
+            };
+            match choice {
+                0 => {
+                    let saved = editor
+                        .update_in(cx, |editor, _, cx| editor.save_to_current_path(cx).is_ok())
+                        .unwrap_or(false);
+                    if !saved {
+                        return;
+                    }
+                }
+                1 => {}
+                _ => return,
+            }
+            let _ = this.update_in(cx, |_, window, _| window.remove_window());
+        })
+        .detach();
+    }
+}
+
+pub(crate) fn document_title(path: &std::path::Path, edited: bool) -> String {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("Untitled PDF");
+    if edited {
+        format!("{name} • — Folio")
+    } else {
+        format!("{name} — Folio")
+    }
+}
+
+pub(crate) fn file_path_from_open_url(value: &str) -> Option<PathBuf> {
+    let raw_path = if let Some(rest) = value.strip_prefix("file://") {
+        rest.strip_prefix("localhost").unwrap_or(rest)
+    } else if value.starts_with('/') {
+        value
+    } else {
+        return None;
+    };
+    let encoded = raw_path.as_bytes();
+    let mut decoded = Vec::with_capacity(encoded.len());
+    let mut index = 0;
+    while index < encoded.len() {
+        if encoded[index] == b'%' && index + 2 < encoded.len() {
+            let high = (encoded[index + 1] as char).to_digit(16)? as u8;
+            let low = (encoded[index + 2] as char).to_digit(16)? as u8;
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(encoded[index]);
+            index += 1;
+        }
+    }
+    let path = String::from_utf8(decoded).ok()?;
+    let path = PathBuf::from(path);
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+        .then_some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_title_includes_file_name_and_edited_marker() {
+        let path = PathBuf::from("/tmp/Quarterly Report.pdf");
+        assert_eq!(document_title(&path, false), "Quarterly Report.pdf — Folio");
+        assert_eq!(
+            document_title(&path, true),
+            "Quarterly Report.pdf • — Folio"
+        );
+    }
+
+    #[test]
+    fn open_url_decodes_pdf_path_and_rejects_other_schemes() {
+        assert_eq!(
+            file_path_from_open_url("file:///Users/ana/Quarterly%20Report.pdf"),
+            Some(PathBuf::from("/Users/ana/Quarterly Report.pdf"))
+        );
+        assert_eq!(
+            file_path_from_open_url("file://localhost/tmp/report%20final.PDF"),
+            Some(PathBuf::from("/tmp/report final.PDF"))
+        );
+        assert_eq!(
+            file_path_from_open_url("https://example.com/file.pdf"),
+            None
+        );
+        assert_eq!(file_path_from_open_url("/tmp/file.txt"), None);
+    }
 }
 
 impl Render for FolioApp {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if _window.window_title() != self.window_title {
+            _window.set_window_title(&self.window_title);
+        }
         let body = match &self.screen {
             Screen::Home(v) => v.clone().into_any_element(),
             Screen::Editor(v) => v.clone().into_any_element(),
             Screen::Tool(v) => v.clone().into_any_element(),
         };
-        div().size_full().bg(theme::bg()).text_color(theme::ink()).child(body)
+        div()
+            .size_full()
+            .bg(theme::bg())
+            .text_color(theme::ink())
+            .child(body)
+            .on_key_down(_cx.listener(Self::on_key_down))
     }
 }

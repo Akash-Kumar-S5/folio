@@ -28,6 +28,8 @@ pub struct PdfDocument {
     /// Original PDF bytes used by content-stream editing before PDFKit rewrites them.
     textedit_source: Vec<u8>,
     textedit_source_is_edited: bool,
+    /// Parsed source and per-page spans for text editing (see textedit/cache.rs).
+    pub(crate) textedit_cache: crate::textedit::TexteditCache,
     #[cfg(target_os = "macos")]
     native: Retained<NativePdfDocument>,
     #[cfg(not(target_os = "macos"))]
@@ -310,10 +312,17 @@ impl PdfDocument {
             self.textedit_source = self.bytes.clone();
         }
         self.textedit_source_is_edited = false;
+        self.textedit_cache.clear();
         Ok(())
     }
 
     pub(crate) fn reload_from_pdf_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.reload_from_pdf_bytes_keeping_cache(bytes)?;
+        self.textedit_cache.clear();
+        Ok(())
+    }
+
+    fn reload_from_pdf_bytes_keeping_cache(&mut self, bytes: &[u8]) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
             let data = NSData::with_bytes(bytes);
@@ -333,6 +342,19 @@ impl PdfDocument {
         Ok(())
     }
 
+    /// Like `reload_from_pdf_bytes` after an edit that changed only `page`'s
+    /// content streams: other pages keep their cached spans.
+    pub(crate) fn reload_after_page_edit(&mut self, bytes: &[u8], page: usize) -> Result<()> {
+        self.reload_from_pdf_bytes_keeping_cache(bytes)?;
+        self.textedit_cache.invalidate_page(page);
+        Ok(())
+    }
+
+    /// Borrow the text-edit source without copying it.
+    pub(crate) fn textedit_source_ref(&self) -> &[u8] {
+        &self.textedit_source
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         #[cfg(target_os = "macos")]
         {
@@ -346,6 +368,7 @@ impl PdfDocument {
                 path: Some(path.to_path_buf()),
                 textedit_source: source,
                 textedit_source_is_edited: false,
+                textedit_cache: Default::default(),
                 native,
             })
         }
@@ -356,6 +379,7 @@ impl PdfDocument {
                 path: Some(path.to_path_buf()),
                 textedit_source: bytes.clone(),
                 textedit_source_is_edited: false,
+                textedit_cache: Default::default(),
                 bytes,
             })
         }
@@ -371,6 +395,7 @@ impl PdfDocument {
                 path: None,
                 textedit_source: bytes.to_vec(),
                 textedit_source_is_edited: false,
+                textedit_cache: Default::default(),
                 native,
             })
         }
@@ -381,6 +406,7 @@ impl PdfDocument {
                 path: None,
                 textedit_source: bytes.to_vec(),
                 textedit_source_is_edited: false,
+                textedit_cache: Default::default(),
                 bytes: bytes.to_vec(),
             })
         }
@@ -1064,18 +1090,239 @@ impl PdfDocument {
     pub fn save(&self, path: &Path) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
-            if self.textedit_source_is_edited {
-                return std::fs::write(path, &self.textedit_source).map_err(FolioError::Io);
-            }
-            let ok = unsafe {
-                self.native
-                    .writeToFile(&NSString::from_str(&path.to_string_lossy()))
-            };
-            if ok { Ok(()) } else { Err(native_error()) }
+            std::fs::write(path, &self.textedit_source).map_err(FolioError::Io)
         }
         #[cfg(not(target_os = "macos"))]
         {
             std::fs::write(path, &self.bytes).map_err(FolioError::Io)
+        }
+    }
+
+    /// Save a copy with editor annotations without changing this document.
+    pub fn save_with_annotations(&self, path: &Path, annotations: &[Annotation]) -> Result<()> {
+        if annotations.is_empty() {
+            return self.save(path);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use lopdf::{Document, Object, ObjectId};
+            use std::collections::{HashMap, HashSet};
+
+            fn import(
+                source: &Document,
+                destination: &mut Document,
+                object: Object,
+                ids: &mut HashMap<ObjectId, ObjectId>,
+            ) -> Result<Object> {
+                Ok(match object {
+                    Object::Reference(id) => {
+                        if let Some(mapped) = ids.get(&id) {
+                            Object::Reference(*mapped)
+                        } else {
+                            let original = source
+                                .get_object(id)
+                                .map_err(|error| FolioError::Other(error.to_string()))?
+                                .clone();
+                            let new_id = destination
+                                .try_add_object(Object::Null)
+                                .map_err(|error| FolioError::Other(error.to_string()))?;
+                            ids.insert(id, new_id);
+                            let copied = import(source, destination, original, ids)?;
+                            destination.set_object(new_id, copied);
+                            Object::Reference(new_id)
+                        }
+                    }
+                    Object::Array(values) => Object::Array(
+                        values
+                            .into_iter()
+                            .map(|value| import(source, destination, value, ids))
+                            .collect::<Result<Vec<_>>>()?,
+                    ),
+                    Object::Dictionary(mut dictionary) => {
+                        for (_, value) in dictionary.iter_mut() {
+                            *value = import(source, destination, value.clone(), ids)?;
+                        }
+                        Object::Dictionary(dictionary)
+                    }
+                    Object::Stream(mut stream) => {
+                        for (_, value) in stream.dict.iter_mut() {
+                            *value = import(source, destination, value.clone(), ids)?;
+                        }
+                        Object::Stream(stream)
+                    }
+                    value => value,
+                })
+            }
+
+            fn resources(source: &Document, page: ObjectId) -> Result<Option<Object>> {
+                let mut current = page;
+                let mut seen = HashSet::new();
+                loop {
+                    if !seen.insert(current) {
+                        return Err(FolioError::Other("PDF page tree contains a cycle".into()));
+                    }
+                    let node = source
+                        .get_dictionary(current)
+                        .map_err(|error| FolioError::Other(error.to_string()))?;
+                    if let Ok(value) = node.get(b"Resources") {
+                        return Ok(Some(value.clone()));
+                    }
+                    match node.get(b"Parent").and_then(Object::as_reference) {
+                        Ok(parent) => current = parent,
+                        Err(_) => return Ok(None),
+                    }
+                }
+            }
+
+            let source = Document::load_mem(&self.textedit_source)
+                .map_err(|error| FolioError::Other(error.to_string()))?;
+            let images: Vec<_> = annotations
+                .iter()
+                .filter_map(|annotation| match annotation {
+                    Annotation::Image { page, rect, bytes } => Some((*page, *rect, bytes.clone())),
+                    _ => None,
+                })
+                .collect();
+            let native_annotations: Vec<_> = annotations
+                .iter()
+                .filter(|annotation| !matches!(annotation, Annotation::Image { .. }))
+                .cloned()
+                .collect();
+            let mut output = if native_annotations.is_empty() {
+                source.clone()
+            } else {
+                let mut copy = PdfDocument::open_bytes(&self.textedit_source)?;
+                copy.apply_annotations(&native_annotations)?;
+                let mut output = Document::load_mem(&copy.textedit_source)
+                    .map_err(|error| FolioError::Other(error.to_string()))?;
+                let source_pages: Vec<_> = source.get_pages().into_values().collect();
+                let output_pages: Vec<_> = output.get_pages().into_values().collect();
+                if source_pages.len() != output_pages.len() {
+                    return Err(FolioError::Other(
+                        "PDFKit changed the page count when saving annotations".into(),
+                    ));
+                }
+                let mut ids: HashMap<_, _> = source_pages
+                    .iter()
+                    .copied()
+                    .zip(output_pages.iter().copied())
+                    .collect();
+                for (source_page, output_page) in source_pages.into_iter().zip(output_pages) {
+                    let source_dict = source
+                        .get_dictionary(source_page)
+                        .map_err(|error| FolioError::Other(error.to_string()))?;
+                    let contents = source_dict
+                        .get(b"Contents")
+                        .ok()
+                        .cloned()
+                        .map(|value| import(&source, &mut output, value, &mut ids))
+                        .transpose()?;
+                    let resources = resources(&source, source_page)?
+                        .map(|value| import(&source, &mut output, value, &mut ids))
+                        .transpose()?;
+                    let page = output
+                        .get_object_mut(output_page)
+                        .and_then(Object::as_dict_mut)
+                        .map_err(|error| FolioError::Other(error.to_string()))?;
+                    if let Some(contents) = contents {
+                        page.set("Contents", contents);
+                    } else {
+                        page.remove(b"Contents");
+                    }
+                    if let Some(resources) = resources {
+                        page.set("Resources", resources);
+                    } else {
+                        page.remove(b"Resources");
+                    }
+                }
+                output
+            };
+            for image in &images {
+                let page_id = *output
+                    .get_pages()
+                    .values()
+                    .nth(image.0)
+                    .ok_or(FolioError::PageOutOfRange(image.0))?;
+                let previous = match resources(&output, page_id)? {
+                    Some(Object::Reference(id)) => Some(
+                        output
+                            .get_object(id)
+                            .and_then(Object::as_dict)
+                            .map_err(|error| FolioError::Other(error.to_string()))?,
+                    ),
+                    Some(Object::Dictionary(ref dictionary)) => Some(dictionary),
+                    Some(_) => return Err(FolioError::Other("Invalid PDF page resources".into())),
+                    None => None,
+                }
+                .and_then(|dictionary| dictionary.get(b"XObject").ok())
+                .map(|objects| match objects {
+                    Object::Reference(id) => output.get_object(*id).and_then(Object::as_dict),
+                    value => value.as_dict(),
+                })
+                .transpose()
+                .map_err(|error| FolioError::Other(error.to_string()))?
+                .and_then(|objects| objects.get(b"FolioImage0").ok().cloned());
+                add_raster_images(&mut output, std::slice::from_ref(image))?;
+                if let Some(previous) = previous {
+                    let page = output
+                        .get_object_mut(page_id)
+                        .and_then(Object::as_dict_mut)
+                        .map_err(|error| FolioError::Other(error.to_string()))?;
+                    let objects = page
+                        .get_mut(b"Resources")
+                        .and_then(Object::as_dict_mut)
+                        .and_then(|resources| resources.get_mut(b"XObject"))
+                        .and_then(Object::as_dict_mut)
+                        .map_err(|error| FolioError::Other(error.to_string()))?;
+                    let added = objects
+                        .get(b"FolioImage0")
+                        .map_err(|error| FolioError::Other(error.to_string()))?
+                        .clone();
+                    let mut suffix = 0u32;
+                    let name = loop {
+                        let name = format!("FolioSavedImage{suffix}");
+                        if objects.get(name.as_bytes()).is_err() {
+                            break name;
+                        }
+                        suffix = suffix
+                            .checked_add(1)
+                            .ok_or_else(|| FolioError::Other("Too many image resources".into()))?;
+                    };
+                    objects.set(name.as_bytes().to_vec(), added);
+                    objects.set("FolioImage0", previous);
+                    let stream_id = *output.get_page_contents(page_id).last().ok_or_else(|| {
+                        FolioError::Other("Image content stream is missing".into())
+                    })?;
+                    let stream = output
+                        .get_object_mut(stream_id)
+                        .and_then(Object::as_stream_mut)
+                        .map_err(|error| FolioError::Other(error.to_string()))?;
+                    let content = std::str::from_utf8(&stream.content)
+                        .map_err(|error| FolioError::Other(error.to_string()))?;
+                    if !content.contains("/FolioImage0 Do") {
+                        return Err(FolioError::Other(
+                            "Image content resource is missing".into(),
+                        ));
+                    }
+                    stream.set_content(
+                        content
+                            .replace("/FolioImage0 Do", &format!("/{name} Do"))
+                            .into_bytes(),
+                    );
+                }
+            }
+            let mut bytes = Vec::new();
+            output
+                .save_to(&mut bytes)
+                .map_err(|error| FolioError::Other(error.to_string()))?;
+            std::fs::write(path, bytes).map_err(FolioError::Io)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = path;
+            Err(FolioError::Unsupported(
+                "annotations require macOS PDFKit".into(),
+            ))
         }
     }
 }

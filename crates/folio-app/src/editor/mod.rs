@@ -9,14 +9,17 @@ mod tests;
 mod toolbar;
 
 use crate::app::FolioApp;
-use folio_core::textedit::TextSpan;
+use folio_core::textedit::{EditOptions, Paragraph, TextSpan};
 use folio_core::{Annotation, Color, PdfDocument, PdfRect};
 use gpui::{
     Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
     Render, ScrollHandle, Styled, Subscription, WeakEntity, Window, div, prelude::FluentBuilder,
     px,
 };
-use gpui_component::input::InputState;
+use gpui_component::{
+    checkbox::Checkbox,
+    input::{InputState, TextareaState},
+};
 use state::Tool;
 use std::{
     collections::{HashMap, VecDeque},
@@ -29,8 +32,27 @@ struct TextEdit {
     font_size: f32,
     input: Entity<InputState>,
     span: Option<TextSpan>,
+    paragraph: Option<ParagraphEdit>,
+    fit_width: bool,
     preview: Option<Result<String, String>>,
     _subscription: Option<Subscription>,
+}
+
+struct ParagraphEdit {
+    paragraph: Paragraph,
+    input: Entity<TextareaState>,
+}
+
+impl TextEdit {
+    fn focus(&self, window: &mut Window, cx: &mut Context<EditorView>) {
+        if let Some(paragraph) = &self.paragraph {
+            paragraph
+                .input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.input.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
 }
 
 enum Gesture {
@@ -68,6 +90,7 @@ pub struct EditorView {
     redo: Vec<History>,
     selected: Option<usize>,
     tool: Tool,
+    paragraph_mode: bool,
     page: usize,
     zoom: f32,
     dirty: bool,
@@ -90,6 +113,19 @@ pub struct EditorView {
 }
 
 impl EditorView {
+    /// Includes unfinished interactions so close prompts cannot discard them silently.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+            || self.text_edit.is_some()
+            || self.signature.is_some()
+            || self.pending_signature.is_some()
+    }
+
+    /// The current save destination. Observe this entity for path or dirty-state changes.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
     pub fn new(
         app: WeakEntity<FolioApp>,
         path: PathBuf,
@@ -117,6 +153,7 @@ impl EditorView {
             } else {
                 Tool::EditText
             },
+            paragraph_mode: false,
             page: 0,
             zoom: 1.0,
             dirty: false,
@@ -243,7 +280,7 @@ impl EditorView {
             if m.shift {
                 self.save_as(window, cx);
             } else {
-                self.save_to(self.path.clone(), cx);
+                let _ = self.save_to_current_path(cx);
             }
         } else if self.text_edit.is_none()
             && self.signature.is_none()
@@ -280,6 +317,10 @@ impl EditorView {
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = crate::app::document_title(&self.path, self.is_dirty());
+        if window.window_title() != title {
+            window.set_window_title(&title);
+        }
         let toolbar = self.toolbar(cx);
         let sidebar = self.sidebar(cx);
         let canvas = self.canvas(window, cx);
@@ -290,7 +331,13 @@ impl Render for EditorView {
             .text_edit
             .as_ref()
             .filter(|edit| edit.span.is_some())
-            .map(|edit| edit.preview.as_ref());
+            .map(|edit| {
+                (
+                    edit.preview.as_ref(),
+                    edit.paragraph.is_some(),
+                    edit.fit_width,
+                )
+            });
         div()
             .size_full()
             .relative()
@@ -305,12 +352,24 @@ impl Render for EditorView {
                 {
                     if event.keystroke.key == "escape" {
                         this.text_edit = None;
+                        this.error = None;
                         this.focus.focus(window, cx);
                         cx.stop_propagation();
                         cx.notify();
                     } else if event.keystroke.key == "enter" {
-                        this.commit_text_span(window, cx);
-                        cx.stop_propagation();
+                        if this
+                            .text_edit
+                            .as_ref()
+                            .is_some_and(|edit| edit.paragraph.is_some())
+                        {
+                            if event.keystroke.modifiers.platform {
+                                this.commit_paragraph(window, cx);
+                                cx.stop_propagation();
+                            }
+                        } else {
+                            this.commit_text_span(window, cx);
+                            cx.stop_propagation();
+                        }
                     }
                 }
             }))
@@ -337,11 +396,12 @@ impl Render for EditorView {
                     .child(sidebar)
                     .child(canvas),
             )
-            .when_some(preview, |el, preview| {
-                let (message, failed) = match preview {
-                    Some(Ok(message)) => (format!("Preview: {message}"), false),
-                    Some(Err(error)) => (format!("Preview unavailable: {error}"), true),
-                    None => ("Editing original text".into(), false),
+            .when_some(preview, |el, (preview, paragraph, fit_width)| {
+                let (message, failed) = match (preview, paragraph) {
+                    (_, true) => ("Paragraph · Cmd+Enter to apply".into(), false),
+                    (Some(Ok(message)), false) => (format!("Preview: {message}"), false),
+                    (Some(Err(error)), false) => (format!("Preview unavailable: {error}"), true),
+                    (None, false) => ("Editing original text".into(), false),
                 };
                 el.child(
                     div()
@@ -353,7 +413,35 @@ impl Render for EditorView {
                         .text_sm()
                         .bg(crate::theme::surface_alt())
                         .when(failed, |el| el.text_color(crate::theme::danger()))
-                        .child(message),
+                        .child(message)
+                        .when(!paragraph, |el| {
+                            el.child(
+                                div()
+                                    .debug_selector(|| "editor-fit-width".to_string())
+                                    .child(
+                                        Checkbox::new("fit-width")
+                                            .label("Fit to width")
+                                            .checked(fit_width)
+                                            .on_click(cx.listener(
+                                                |this, checked: &bool, window, cx| {
+                                                    if let Some(edit) = this.text_edit.as_mut() {
+                                                        edit.fit_width = *checked;
+                                                        this.refresh_span_preview(cx);
+                                                        cx.on_next_frame(
+                                                            window,
+                                                            |this, window, cx| {
+                                                                if let Some(edit) = &this.text_edit
+                                                                {
+                                                                    edit.focus(window, cx);
+                                                                }
+                                                            },
+                                                        );
+                                                    }
+                                                },
+                                            )),
+                                    ),
+                            )
+                        }),
                 )
             })
             .when_some(self.edit_badge.clone(), |el, badge| {

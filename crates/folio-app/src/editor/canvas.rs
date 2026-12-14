@@ -178,7 +178,6 @@ impl EditorView {
                 .as_ref()
                 .filter(|edit| edit.page == page)
                 .map(|edit| {
-                    let mut input = gpui_component::input::Input::new(&edit.input);
                     let mut container = div()
                         .absolute()
                         .debug_selector(|| "editor-text-input".to_string())
@@ -197,29 +196,62 @@ impl EditorView {
                                     "Helvetica".into()
                                 }
                             });
+                        let height = edit.paragraph.as_ref().map_or(edit.rect.h, |paragraph| {
+                            edit.rect
+                                .h
+                                .max(paragraph.paragraph.leading.max(span.size * 1.2) * 2.)
+                        });
+                        let line_height =
+                            edit.paragraph.as_ref().map_or(edit.rect.h, |paragraph| {
+                                if paragraph.paragraph.leading > 0. {
+                                    paragraph.paragraph.leading
+                                } else {
+                                    span.size * 1.2
+                                }
+                            });
                         container = container
                             .w(px(edit.rect.w * zoom))
-                            .h(px(edit.rect.h * zoom))
+                            .h(px(height * zoom))
                             .bg(gpui::white());
-                        input = input
-                            .appearance(false)
-                            .size_full()
-                            .px_0()
-                            .py_0()
-                            .font_family(family)
-                            .font_weight(if span.font.bold {
-                                gpui::FontWeight::BOLD
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
-                            .text_size(px(span.size * zoom))
-                            .line_height(px(edit.rect.h * zoom))
-                            .text_color(super::overlay::color(span.color))
-                            .when(span.font.italic, |input| input.italic());
+                        let weight = if span.font.bold {
+                            gpui::FontWeight::BOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        };
+                        let child = if let Some(paragraph) = &edit.paragraph {
+                            gpui_component::input::Textarea::new(&paragraph.input)
+                                .appearance(false)
+                                .h(px(height * zoom))
+                                .size_full()
+                                .px_0()
+                                .py_0()
+                                .font_family(family)
+                                .font_weight(weight)
+                                .text_size(px(span.size * zoom))
+                                .line_height(px(line_height * zoom))
+                                .text_color(super::overlay::color(span.color))
+                                .when(span.font.italic, |input| input.italic())
+                                .into_any_element()
+                        } else {
+                            gpui_component::input::Input::new(&edit.input)
+                                .appearance(false)
+                                .size_full()
+                                .px_0()
+                                .py_0()
+                                .font_family(family)
+                                .font_weight(weight)
+                                .text_size(px(span.size * zoom))
+                                .line_height(px(line_height * zoom))
+                                .text_color(super::overlay::color(span.color))
+                                .when(span.font.italic, |input| input.italic())
+                                .into_any_element()
+                        };
+                        container.child(child)
                     } else {
-                        container = container.w(px((edit.rect.w * zoom).max(120.)));
+                        container
+                            .w(px((edit.rect.w * zoom).max(120.)))
+                            .child(gpui_component::input::Input::new(&edit.input))
                     }
-                    container.child(input)
                 });
             let hover = self
                 .hovered_span
@@ -237,6 +269,7 @@ impl EditorView {
                         .border_color(theme::accent())
                 });
             let origin_down = origin.clone();
+            let origin_capture = origin.clone();
             let origin_move = origin.clone();
             let origin_up = origin.clone();
             let origin_out = origin;
@@ -247,6 +280,15 @@ impl EditorView {
                 .children(visuals)
                 .children(hover)
                 .children(input)
+                .capture_any_mouse_down(cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    if event.button == MouseButton::Left && event.click_count == 3 && this.tool == super::Tool::EditText
+                        && !this.text_edit.as_ref().is_some_and(|edit| edit.paragraph.is_some())
+                    {
+                        let at = super::overlay::local(event.position, origin_capture.get(), this.zoom);
+                        this.begin_paragraph_at(page, at, window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 .on_hover(cx.listener(move |this, hovered, _, cx| {
                     if !hovered && this.hovered_span.as_ref().is_some_and(|span| span.page == page) {
                         this.hovered_span = None;

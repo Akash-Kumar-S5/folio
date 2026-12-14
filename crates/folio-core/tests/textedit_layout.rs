@@ -4,6 +4,7 @@
 //! content operators that exercise layout in production are covered.
 
 use folio_core::PdfDocument;
+use folio_core::textedit::EditOptions;
 use lopdf::{Document, Object, Stream, dictionary};
 use std::{fs, path::PathBuf};
 
@@ -327,7 +328,7 @@ fn width_change_fits_to_original_width_with_tz() {
     let initial = find_span(&document, "IIII");
     let initial_width = initial.rect.w;
     document
-        .edit_span(&initial.id, "MMMMMMMM")
+        .edit_span_with(&initial.id, "MMMMMMMM", EditOptions { fit_width: true })
         .expect("edit scaled text");
     let scaled_width = find_span(&document, "MMMMMMMM").rect.w;
     let (reference, reference_path) = fixture(unscaled, false);
@@ -360,4 +361,25 @@ fn width_change_fits_to_original_width_with_tz() {
     let _ = fs::remove_file(scaled_path);
     let _ = fs::remove_file(reference_path);
     let _ = fs::remove_file(edited_path);
+}
+
+#[test]
+fn default_edit_keeps_natural_width_and_existing_tz() {
+    // Fit-to-width is opt-in: a plain edit_span keeps the 50% Tz and lets the
+    // line grow to the new text's natural width.
+    let (mut document, path) = fixture("BT /F1 12 Tf 50 Tz 1 0 0 1 30 220 Tm (IIII) Tj ET", false);
+    let initial = find_span(&document, "IIII");
+    document
+        .edit_span(&initial.id, "MMMMMMMM")
+        .expect("edit scaled text");
+    let edited = find_span(&document, "MMMMMMMM");
+    // 8 × M (833/1000) × 12pt × 50%.
+    let natural = 8.0 * 0.833 * 12.0 * 0.5;
+    assert!(
+        (edited.rect.w - natural).abs() <= 1.5,
+        "default edit should keep natural width {natural:.2}, got {:.2}",
+        edited.rect.w
+    );
+    assert!((edited.rect.x - initial.rect.x).abs() <= 0.5, "left origin moved");
+    let _ = fs::remove_file(path);
 }

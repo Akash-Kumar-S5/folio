@@ -1,22 +1,44 @@
 use super::*;
 
-pub(super) fn source_text_color(
-    pdf: &lopdf::Document,
-    page_id: lopdf::ObjectId,
-    fragment: &TextFragment,
-) -> Option<[f32; 3]> {
-    let stream_index = fragment.source_stream?;
-    let target_offset = fragment.source_op_start?;
-    let stream_id = *pdf.get_page_contents(page_id).get(stream_index)?;
-    let stream = pdf.get_object(stream_id).ok()?.as_stream().ok()?;
-    let data = stream.decompressed_content().ok()?;
+/// Fill colour in effect at each operator of a page's content streams,
+/// computed once per stream (one decode + tokenize) and looked up per
+/// fragment by binary search.
+#[derive(Default)]
+pub(super) struct TextColors {
+    streams: std::collections::HashMap<usize, Option<Vec<(usize, [f32; 3])>>>,
+}
+
+impl TextColors {
+    pub(super) fn color(
+        &mut self,
+        pdf: &lopdf::Document,
+        page_id: lopdf::ObjectId,
+        fragment: &TextFragment,
+    ) -> Option<[f32; 3]> {
+        let stream_index = fragment.source_stream?;
+        let target_offset = fragment.source_op_start?;
+        let states = self
+            .streams
+            .entry(stream_index)
+            .or_insert_with(|| {
+                let stream_id = *pdf.get_page_contents(page_id).get(stream_index)?;
+                let stream = pdf.get_object(stream_id).ok()?.as_stream().ok()?;
+                let data = stream.decompressed_content().ok()?;
+                Some(color_states(&data))
+            })
+            .as_ref()?;
+        // The colour after every token that starts before the show operator.
+        let index = states.partition_point(|(offset, _)| *offset < target_offset);
+        Some(index.checked_sub(1).map_or([0.0; 3], |i| states[i].1))
+    }
+}
+
+fn color_states(data: &[u8]) -> Vec<(usize, [f32; 3])> {
+    let mut states = Vec::new();
     let mut color = [0.0f32; 3];
     let mut stack = Vec::new();
     let mut operands = Vec::<f32>::new();
-    for (offset, token) in pdf_operator_tokens(&data) {
-        if offset >= target_offset {
-            break;
-        }
+    for (offset, token) in pdf_operator_tokens(data) {
         match token.as_str() {
             "q" => stack.push(color),
             "Q" => {
@@ -42,7 +64,7 @@ pub(super) fn source_text_color(
                 operands.clear();
             }
             "g" if !operands.is_empty() => {
-                let gray = *operands.last()?;
+                let gray = operands[operands.len() - 1];
                 color = [gray; 3];
                 operands.clear();
             }
@@ -72,8 +94,9 @@ pub(super) fn source_text_color(
             }
             _ => operands.clear(),
         }
+        states.push((offset, color));
     }
-    Some(color)
+    states
 }
 
 pub(super) fn pdf_operator_tokens(data: &[u8]) -> Vec<(usize, String)> {
@@ -144,7 +167,8 @@ pub(super) fn page_geometry(
 ) -> Result<(f32, f32, i32)> {
     let mut id = page_id;
     let mut box_values = None;
-    let mut rotation = 0;
+    // The nearest /Rotate wins, including an explicit 0 over a parent's value.
+    let mut rotation: Option<i32> = None;
     for _ in 0..32 {
         let dictionary = pdf
             .get_object(id)
@@ -161,12 +185,13 @@ pub(super) fn page_geometry(
                 }
             }
         }
-        if rotation == 0 {
+        if rotation.is_none() {
             rotation = dictionary
                 .get(b"Rotate")
                 .ok()
+                .and_then(|value| resolve(pdf, value))
                 .and_then(|value| value.as_i64().ok())
-                .unwrap_or(0) as i32;
+                .map(|value| value as i32);
         }
         match dictionary
             .get(b"Parent")
@@ -177,7 +202,7 @@ pub(super) fn page_geometry(
         }
     }
     let (x0, y0, x1, y1) = box_values.unwrap_or((0.0, 0.0, 612.0, 792.0));
-    Ok(((x1 - x0).abs(), (y1 - y0).abs(), rotation.rem_euclid(360)))
+    Ok(((x1 - x0).abs(), (y1 - y0).abs(), rotation.unwrap_or(0).rem_euclid(360)))
 }
 
 pub(super) fn used_simple_font_codes(

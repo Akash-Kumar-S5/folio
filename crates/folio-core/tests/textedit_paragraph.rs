@@ -222,3 +222,59 @@ fn rewrapped_short_lines_are_not_stretched() {
         before.column_width
     );
 }
+
+#[test]
+fn explicit_newlines_are_hard_line_breaks() {
+    let mut doc = PdfDocument::open(&fixture()).unwrap();
+    let before = body(&doc);
+    // Two short hard lines, then a long hard line that must wrap on its own.
+    let text = "Folio edits each line.\r\nThe original font.\n".to_owned() + ORIGINAL;
+    let wrapped = doc.wrap_paragraph_text(&before.id, &text).unwrap();
+    assert_eq!(wrapped[0], "Folio edits each line.");
+    assert_eq!(wrapped[1], "The original font.");
+    assert_eq!(&wrapped[2..], &before.lines.iter().map(|l| normalize(&l.text)).collect::<Vec<_>>()[..]);
+
+    let outcome = doc.edit_paragraph(&before.id, &text).unwrap();
+    assert_eq!(outcome.added_lines, 2);
+    let spans = doc.text_spans(0).unwrap();
+    let mut lines = spans
+        .iter()
+        .filter(|s| s.font.resource == before.lines[0].font.resource && s.baseline > before.lines[0].baseline - 1.0)
+        .collect::<Vec<_>>();
+    lines.sort_by(|a, b| a.baseline.total_cmp(&b.baseline));
+    let texts = lines.iter().map(|s| normalize(&s.text)).collect::<Vec<_>>();
+    assert_eq!(texts, wrapped, "page lines differ from hard-wrapped text");
+    // Short hard lines are not stretched to the column.
+    assert!(lines[0].rect.w < before.column_width * 0.5, "hard line stretched: {}", lines[0].rect.w);
+    for pair in lines.windows(2) {
+        let step = pair[1].baseline - pair[0].baseline;
+        assert!((step - before.leading).abs() < 1.0, "leading changed: {step}");
+    }
+    save_copy(&doc, "hard-breaks.pdf");
+}
+
+#[test]
+fn empty_hard_line_leaves_a_blank_line_at_the_leading() {
+    let mut doc = PdfDocument::open(&fixture()).unwrap();
+    let before = body(&doc);
+    doc.edit_paragraph(&before.id, "Folio edits each line.\n\nThe original font.\n\n").unwrap();
+    let spans = doc.text_spans(0).unwrap();
+    let first = spans.iter().find(|s| normalize(&s.text) == "Folio edits each line.").expect("first line");
+    let third = spans.iter().find(|s| normalize(&s.text) == "The original font.").expect("third line");
+    assert!(
+        (third.baseline - first.baseline - 2.0 * before.leading).abs() < 1.0,
+        "blank line did not keep one leading step: {} → {}",
+        first.baseline,
+        third.baseline
+    );
+    let body_lines = spans
+        .iter()
+        .filter(|s| s.font.resource == before.lines[0].font.resource && !s.text.trim().is_empty())
+        .filter(|s| s.baseline > before.lines[0].baseline - 1.0)
+        .count();
+    assert_eq!(body_lines, 2, "other original lines should be gone");
+    let mut fresh = PdfDocument::open(&fixture()).unwrap();
+    let id = body(&fresh).id;
+    let error = fresh.edit_paragraph(&id, "\n \r\n").unwrap_err();
+    assert!(error.to_string().contains("cannot be empty"), "{error}");
+}

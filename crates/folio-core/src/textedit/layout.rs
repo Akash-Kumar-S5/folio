@@ -88,3 +88,64 @@ pub(super) fn displayed_bounds(
         ),
     }
 }
+
+/// Horizontal alignment of one line, used to keep its anchor when the
+/// replacement text is wider or narrower than the original.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LineAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Infer a line's alignment: first from neighbouring lines that share its
+/// left edge, centre or right edge, then from its position on the page.
+pub(super) fn detect_alignment(span: &TextSpan, spans: &[TextSpan], page_width: f32) -> LineAlign {
+    let tolerance = (span.size * 0.15).max(1.5);
+    let reach = span.size.max(1.0) * 4.0;
+    let left = span.rect.x;
+    let right = span.rect.x + span.rect.w;
+    let center = span.rect.x + span.rect.w / 2.0;
+    let (mut lefts, mut centers, mut rights) = (0, 0, 0);
+    for other in spans {
+        if other.id == span.id
+            || other.text.trim().is_empty()
+            || (other.baseline - span.baseline).abs() > reach
+            || (other.baseline - span.baseline).abs() < span.size * 0.5
+        {
+            continue;
+        }
+        let other_left = other.rect.x;
+        let other_right = other.rect.x + other.rect.w;
+        if (other_left - left).abs() <= tolerance {
+            lefts += 1;
+        }
+        if ((other_left + other_right) / 2.0 - center).abs() <= tolerance {
+            centers += 1;
+        }
+        if (other_right - right).abs() <= tolerance {
+            rights += 1;
+        }
+    }
+    if lefts > 0 || centers > 0 || rights > 0 {
+        return if lefts >= centers && lefts >= rights {
+            LineAlign::Left
+        } else if centers >= rights {
+            LineAlign::Center
+        } else {
+            LineAlign::Right
+        };
+    }
+    if page_width <= 0.0 {
+        return LineAlign::Left;
+    }
+    let left_gap = left;
+    let right_gap = page_width - right;
+    if (center - page_width / 2.0).abs() <= (page_width * 0.01).max(2.0) && left_gap > span.size {
+        LineAlign::Center
+    } else if right_gap >= 0.0 && right_gap <= left_gap * 0.35 && left_gap > page_width * 0.4 {
+        LineAlign::Right
+    } else {
+        LineAlign::Left
+    }
+}

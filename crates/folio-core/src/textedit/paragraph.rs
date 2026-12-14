@@ -225,7 +225,7 @@ impl PdfDocument {
             .find(|paragraph| paragraph.id == *id)
             .ok_or_else(|| FolioError::Other("paragraph is stale or no longer exists".into()))?;
         let new_lines = self.wrap_for(&paragraph, new_text)?;
-        if new_lines.is_empty() {
+        if new_lines.iter().all(String::is_empty) {
             return Err(FolioError::Other("replacement text cannot be empty".into()));
         }
         let original = self.textedit_source_bytes();
@@ -259,7 +259,26 @@ impl PdfDocument {
             .ok_or(FolioError::PageOutOfRange(paragraph.page))?;
         let parsed = interpret_page(&pdf, page_id);
         let measure = Measure::for_resource(&parsed, &paragraph.lines[0].font.resource);
-        Ok(measure.wrap(text, paragraph.lines[0].size, paragraph.column_width))
+        // Each hard line (`\n`) wraps on its own; an empty hard line stays a
+        // blank line that still takes one leading step. Trailing blanks draw
+        // nothing, so they are dropped.
+        let mut lines = Vec::new();
+        for hard_line in text.split('\n') {
+            let wrapped = measure.wrap(
+                hard_line.trim_end_matches('\r'),
+                paragraph.lines[0].size,
+                paragraph.column_width,
+            );
+            if wrapped.is_empty() {
+                lines.push(String::new());
+            } else {
+                lines.extend(wrapped);
+            }
+        }
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        Ok(lines)
     }
 
     fn apply_paragraph_edit(
@@ -274,25 +293,29 @@ impl PdfDocument {
         let old_count = paragraph.lines.len();
         let keep = old_count.min(new_lines.len());
         let line_vector = self.line_vector(paragraph)?;
+        let mut blank_later = Vec::new();
         let mut line_outcomes = Vec::new();
 
         // 1. Edit the lines that stay.
         for (index, new_line) in new_lines.iter().enumerate().take(keep) {
             let span = self.line_at(page, &resource, baselines[index], size)?;
+            if new_line.is_empty() {
+                // Blank it after lines are added: the last original line is
+                // their template and must still be drawn.
+                blank_later.push(index);
+                continue;
+            }
             if normalize(&span.text) == normalize(new_line) {
                 continue;
             }
             line_outcomes.push(self.edit_span(&span.id, new_line)?);
         }
 
-        // 2. Remove surplus lines (bottom-up keeps the rest addressable).
-        for index in (keep..old_count).rev() {
-            let span = self.line_at(page, &resource, baselines[index], size)?;
-            self.blank_line(&span)?;
-        }
-
-        // 3. Add lines below the last original line.
+        // 2. Add lines below the last original line.
         for (index, new_line) in new_lines.iter().enumerate().skip(old_count) {
+            if new_line.is_empty() {
+                continue;
+            }
             let steps = (index - (old_count - 1)) as f32;
             let source = self.line_at(page, &resource, baselines[old_count - 1], size)?;
             let placeholder =
@@ -314,6 +337,14 @@ impl PdfDocument {
                     FolioError::Other("added paragraph line was not found after insertion".into())
                 })?;
             line_outcomes.push(self.edit_span(&copy.id, new_line)?);
+        }
+
+        // 3. Remove surplus lines and blank hard-break lines, bottom-up.
+        blank_later.extend(keep..old_count);
+        blank_later.sort_unstable();
+        for index in blank_later.into_iter().rev() {
+            let span = self.line_at(page, &resource, baselines[index], size)?;
+            self.blank_line(&span)?;
         }
 
         Ok(ParagraphOutcome {
@@ -406,7 +437,7 @@ impl PdfDocument {
             }
         }
         stream.set_plain_content(data);
-        self.reload_from_pdf_bytes(&save(&mut pdf)?)
+        self.reload_after_page_edit(&save(&mut pdf)?, span.page)
     }
 
     /// Append a copy of `source`'s line, moved by `offset` in default user
@@ -496,7 +527,7 @@ impl PdfDocument {
             .unwrap_or_else(|_| stream.content.clone());
         data.extend_from_slice(block.as_bytes());
         stream.set_plain_content(data);
-        self.reload_from_pdf_bytes(&save(&mut pdf)?)?;
+        self.reload_after_page_edit(&save(&mut pdf)?, source.page)?;
         Ok(placeholder)
     }
 }

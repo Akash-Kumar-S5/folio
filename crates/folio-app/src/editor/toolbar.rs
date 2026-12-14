@@ -152,9 +152,9 @@ impl EditorView {
                             .label("Save")
                             .primary()
                             .disabled(!enabled)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.save_to(this.path.clone(), cx)),
-                            ),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.save_to_current_path(cx);
+                            })),
                     )
                     .child(
                         Button::new("save-as")
@@ -172,6 +172,22 @@ impl EditorView {
                     .gap_1()
                     .px_2()
                     .pb_2()
+                    .child(
+                        Button::new("paragraph-mode")
+                            .label("Paragraph")
+                            .debug_selector(|| "editor-paragraph-mode".to_string())
+                            .small()
+                            .disabled(
+                                !enabled || self.tool != Tool::EditText || self.text_edit.is_some(),
+                            )
+                            .when(self.paragraph_mode, |b| b.primary())
+                            .when(!self.paragraph_mode, |b| b.ghost())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.paragraph_mode = !this.paragraph_mode;
+                                this.hovered_span = None;
+                                cx.notify();
+                            })),
+                    )
                     .children(Tool::ALL.into_iter().map(|tool| {
                         Button::new(tool.label())
                             .label(tool.label())
@@ -297,11 +313,7 @@ impl EditorView {
     }
 
     fn home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.dirty
-            && self.text_edit.is_none()
-            && self.signature.is_none()
-            && self.pending_signature.is_none()
-        {
+        if !self.is_dirty() {
             let _ = self
                 .app
                 .update(cx, |app, cx| app.navigate(Navigate::Home, window, cx));
@@ -336,7 +348,9 @@ impl EditorView {
         let answer = cx.prompt_for_new_path(parent, Some(&suggested));
         cx.spawn_in(window, async move |this, cx| match answer.await {
             Ok(Ok(Some(path))) => {
-                let _ = this.update_in(cx, |this, _, cx| this.save_to(path, cx));
+                let _ = this.update_in(cx, |this, _, cx| {
+                    let _ = this.save_to(path, cx);
+                });
             }
             Ok(Ok(None)) => {}
             Ok(Err(e)) => {
@@ -355,37 +369,91 @@ impl EditorView {
         .detach();
     }
 
-    pub(super) fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.text_edit.is_some() {
-            self.error = Some("Finish or cancel text editing before saving.".into());
-            cx.notify();
-            return;
-        }
-        let Some(document) = self.document.as_ref() else {
-            return;
-        };
-        // Stage through a separate PDF so saving twice cannot duplicate pending annotations.
-        let result = with_temporary_pdf(|temp| {
-            document.save(temp).map_err(|e| e.to_string())?;
-            let mut copy = folio_core::PdfDocument::open(temp).map_err(|e| e.to_string())?;
-            copy.apply_annotations(&self.annotations)
-                .map_err(|e| e.to_string())?;
-            let parent = path.parent().unwrap_or(Path::new("."));
+    pub fn save_to_current_path(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.save_to(self.path.clone(), cx)
+    }
+
+    pub(super) fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Result<(), String> {
+        let result = if self.text_edit.is_some()
+            || self.signature.is_some()
+            || self.pending_signature.is_some()
+        {
+            Err("Finish or cancel the current edit before saving.".into())
+        } else if let Some(document) = self.document.as_ref() {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
             with_temporary_pdf_in(parent, |output| {
+                document
+                    .save_with_annotations(output, &self.annotations)
+                    .map_err(|e| e.to_string())?;
                 use std::os::unix::fs::PermissionsExt;
-                copy.save(output).map_err(|e| e.to_string())?;
-                let permissions = match std::fs::metadata(&path) {
-                    Ok(metadata) => metadata.permissions(),
+                let (permissions, existing) = match std::fs::metadata(&path) {
+                    Ok(metadata) => (metadata.permissions(), true),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        std::fs::Permissions::from_mode(0o600)
+                        (std::fs::Permissions::from_mode(0o600), false)
                     }
                     Err(e) => return Err(e.to_string()),
                 };
-                std::fs::set_permissions(output, permissions).map_err(|e| e.to_string())?;
+                std::fs::set_permissions(output, permissions.clone()).map_err(|e| e.to_string())?;
+                if existing {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let mut backup_name = path.as_os_str().to_os_string();
+                    backup_name.push(".bak");
+                    let backup = PathBuf::from(backup_name);
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&backup)
+                    {
+                        Ok(mut destination) => {
+                            let copied = (|| -> Result<(), String> {
+                                let mut source =
+                                    std::fs::File::open(&path).map_err(|e| e.to_string())?;
+                                std::io::copy(&mut source, &mut destination)
+                                    .map_err(|e| e.to_string())?;
+                                destination
+                                    .set_permissions(permissions)
+                                    .map_err(|e| e.to_string())?;
+                                destination.sync_all().map_err(|e| e.to_string())
+                            })();
+                            if let Err(error) = copied {
+                                return match std::fs::remove_file(&backup) {
+                                    Ok(()) => Err(format!("Could not create backup: {error}")),
+                                    Err(cleanup) => Err(format!(
+                                        "Could not create backup: {error}; could not remove incomplete backup: {cleanup}"
+                                    )),
+                                };
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            if !std::fs::symlink_metadata(&backup)
+                                .map_err(|e| e.to_string())?
+                                .file_type()
+                                .is_file()
+                            {
+                                return Err(format!(
+                                    "Backup path is not a regular file: {}",
+                                    backup.display()
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            return Err(format!(
+                                "Could not create backup {}: {error}",
+                                backup.display()
+                            ));
+                        }
+                    }
+                }
                 std::fs::rename(output, &path).map_err(|e| e.to_string())
             })
-        });
-        match result {
+        } else {
+            Err("No document open".into())
+        };
+        match &result {
             Ok(()) => {
                 self.path = path;
                 self.dirty = false;
@@ -394,6 +462,7 @@ impl EditorView {
             Err(error) => self.error = Some(format!("Could not save PDF: {error}")),
         }
         cx.notify();
+        result
     }
 }
 

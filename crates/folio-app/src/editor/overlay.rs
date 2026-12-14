@@ -1,4 +1,4 @@
-use super::{EditorView, Gesture, TextEdit, Tool, state};
+use super::{EditorView, Gesture, ParagraphEdit, TextEdit, Tool, state};
 use crate::theme;
 use folio_core::{Annotation, Color, FieldKind, FontFamily, PdfRect};
 use gpui::{
@@ -8,7 +8,7 @@ use gpui::{
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
-    input::{InputEvent, InputState},
+    input::{InputEvent, InputState, TextareaState},
 };
 
 fn outcome_label(outcome: &folio_core::textedit::EditOutcome) -> String {
@@ -211,7 +211,7 @@ pub(super) fn visuals(annotations: &[Annotation], zoom: f32) -> Vec<gpui::AnyEle
     elements
 }
 
-fn local(position: Point<Pixels>, bounds: Bounds<Pixels>, zoom: f32) -> (f32, f32) {
+pub(super) fn local(position: Point<Pixels>, bounds: Bounds<Pixels>, zoom: f32) -> (f32, f32) {
     (
         f32::from(position.x - bounds.origin.x) / zoom,
         f32::from(position.y - bounds.origin.y) / zoom,
@@ -362,6 +362,10 @@ impl EditorView {
                 cx,
             );
         } else if self.tool == Tool::EditText {
+            if self.paragraph_mode {
+                self.begin_paragraph_at(page, at, window, cx);
+                return;
+            }
             match self.document.as_ref().unwrap().span_at(page, at.0, at.1) {
                 Ok(Some(span)) => self.begin_text(
                     page,
@@ -408,19 +412,10 @@ impl EditorView {
                 if edit.input != source {
                     return;
                 }
-                let Some(span) = &edit.span else {
+                if edit.span.is_none() {
                     return;
-                };
-                let text = source.read(cx).value().to_string();
-                let preview = this
-                    .document
-                    .as_ref()
-                    .expect("text edit requires a document")
-                    .preview_edit(&span.id, &text)
-                    .map(|outcome| outcome_label(&outcome))
-                    .map_err(|error| error.to_string());
-                this.text_edit.as_mut().unwrap().preview = Some(preview);
-                cx.notify();
+                }
+                this.refresh_span_preview(cx);
             })
         });
         input.update(cx, |input, cx| input.focus(window, cx));
@@ -430,16 +425,105 @@ impl EditorView {
             font_size,
             input,
             span,
+            paragraph: None,
+            fit_width: false,
             preview: None,
             _subscription: subscription,
         });
         cx.on_next_frame(window, |this, window, cx| {
             if let Some(edit) = &this.text_edit {
-                edit.input.update(cx, |input, cx| input.focus(window, cx));
+                edit.focus(window, cx);
             }
         });
         self.hovered_span = None;
         self.edit_badge = None;
+    }
+
+    pub(super) fn refresh_span_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.text_edit.as_ref() else {
+            return;
+        };
+        let Some(span) = edit.span.as_ref() else {
+            return;
+        };
+        if edit.paragraph.is_some() {
+            return;
+        }
+        let text = edit.input.read(cx).value().to_string();
+        let options = super::EditOptions {
+            fit_width: edit.fit_width,
+        };
+        let preview = self
+            .document
+            .as_ref()
+            .expect("text edit requires a document")
+            .preview_edit_with(&span.id, &text, options)
+            .map(|outcome| outcome_label(&outcome))
+            .map_err(|error| error.to_string());
+        self.text_edit.as_mut().unwrap().preview = Some(preview);
+        cx.notify();
+    }
+
+    pub(super) fn begin_paragraph_at(
+        &mut self,
+        page: usize,
+        at: (f32, f32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(edit) = &self.text_edit {
+            if edit.paragraph.is_some() {
+                return;
+            }
+            if edit
+                .span
+                .as_ref()
+                .is_some_and(|span| edit.input.read(cx).value() != span.text)
+            {
+                self.error = Some("Finish or cancel the current text edit first".into());
+                cx.notify();
+                return;
+            }
+        }
+        let paragraphs = match self.document.as_ref().unwrap().paragraphs(page) {
+            Ok(paragraphs) => paragraphs,
+            Err(error) => {
+                self.error = Some(format!("Could not read paragraph: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        let Some(paragraph) = paragraphs
+            .into_iter()
+            .filter(|paragraph| paragraph.rect.contains(at.0, at.1))
+            .min_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h)))
+        else {
+            return;
+        };
+        let Some(span) = paragraph.lines.first().cloned() else {
+            return;
+        };
+        let textarea = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(paragraph.lines.len().max(2))
+                .default_value(paragraph.text.clone())
+        });
+        self.begin_text(
+            page,
+            paragraph.rect,
+            span.text.clone(),
+            span.size,
+            Some(span),
+            window,
+            cx,
+        );
+        self.text_edit.as_mut().unwrap().paragraph = Some(ParagraphEdit {
+            paragraph,
+            input: textarea,
+        });
+        self.text_edit.as_ref().unwrap().focus(window, cx);
+        self.error = None;
+        cx.notify();
     }
 
     pub(super) fn text_editor(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
@@ -566,11 +650,14 @@ impl EditorView {
             return;
         }
         let id = span.id.clone();
+        let options = super::EditOptions {
+            fit_width: edit.fit_width,
+        };
         let document = self
             .document
             .as_ref()
             .expect("text edit requires a document");
-        if let Err(error) = document.preview_edit(&id, &text) {
+        if let Err(error) = document.preview_edit_with(&id, &text, options) {
             self.error = Some(format!("Could not preview text edit: {error}"));
             cx.notify();
             return;
@@ -583,7 +670,12 @@ impl EditorView {
                 return;
             }
         };
-        match self.document.as_mut().unwrap().edit_span(&id, &text) {
+        match self
+            .document
+            .as_mut()
+            .unwrap()
+            .edit_span_with(&id, &text, options)
+        {
             Ok(outcome) => {
                 self.undo.push(previous);
                 self.redo.clear();
@@ -600,6 +692,64 @@ impl EditorView {
         cx.notify();
     }
 
+    pub(super) fn commit_paragraph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self
+            .text_edit
+            .as_ref()
+            .and_then(|edit| edit.paragraph.as_ref())
+        else {
+            return;
+        };
+        let text = edit.input.read(cx).value().to_string();
+        if text == edit.paragraph.text {
+            self.text_edit = None;
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if text.contains(['\n', '\r']) {
+            self.error = Some("The PDF engine cannot yet preserve explicit paragraph line breaks. Remove them before applying, or cancel the edit.".into());
+            cx.notify();
+            return;
+        }
+        let id = edit.paragraph.id.clone();
+        let previous = match self.document_history() {
+            Ok(history) => history,
+            Err(error) => {
+                self.error = Some(format!("Could not record text history: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        match self.document.as_mut().unwrap().edit_paragraph(&id, &text) {
+            Ok(outcome) => {
+                self.undo.push(previous);
+                self.redo.clear();
+                self.cache.clear();
+                self.cached_scales.clear();
+                self.dirty = true;
+                self.error = None;
+                self.edit_badge = if outcome.font_preserved() {
+                    Some("Original font".into())
+                } else {
+                    Some(
+                        outcome
+                            .line_outcomes
+                            .iter()
+                            .filter(|item| !item.font_preserved)
+                            .map(outcome_label)
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    )
+                };
+                self.text_edit = None;
+                self.focus.focus(window, cx);
+            }
+            Err(error) => self.error = Some(format!("Could not edit paragraph: {error}")),
+        }
+        cx.notify();
+    }
+
     pub(super) fn page_up(
         &mut self,
         page: usize,
@@ -609,7 +759,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         if let Some(edit) = &self.text_edit {
-            edit.input.update(cx, |input, cx| input.focus(window, cx));
+            edit.focus(window, cx);
             return;
         }
         let at = local(position, bounds, self.zoom);
