@@ -7,6 +7,7 @@ edition = "2024"
 thiserror = "2"
 image.workspace = true
 lopdf = { version = "0.48", default-features = false }
+harumi = { version = "=1.31.0", default-features = false }
 docx-rs = { version = "0.4.22", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]

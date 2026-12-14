@@ -1,8 +1,10 @@
 use super::{EditorView, Tool};
 use crate::theme;
+use folio_core::{Annotation, Color, PdfRect};
 use gpui::{
     AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, PathBuilder, PathPromptOptions, Pixels, Styled, Window, canvas, div, point, px,
+    ParentElement, PathBuilder, PathPromptOptions, Pixels, Styled, Window, canvas, div, point,
+    prelude::FluentBuilder, px,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
@@ -12,7 +14,45 @@ use std::{cell::Cell, rc::Rc};
 
 pub(super) enum Signature {
     Drawn(Vec<Vec<(f32, f32)>>),
-    Typed(String),
+    Typed(TypedSignature),
+}
+
+pub(super) struct TypedSignature {
+    bytes: Vec<u8>,
+    aspect_ratio: f32,
+}
+
+impl TypedSignature {
+    fn new(text: &str) -> Result<Self, String> {
+        if text.trim().is_empty() {
+            return Err("Draw or type a signature first.".into());
+        }
+        let bytes = folio_core::convert::signature_png(text, 28., Color::BLACK)
+            .map_err(|error| format!("Could not render signature: {error}"))?;
+        let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+            .map_err(|error| format!("Could not read signature image: {error}"))?;
+        if image.width() == 0 || image.height() == 0 {
+            return Err("Signature image has invalid dimensions.".into());
+        }
+        Ok(Self {
+            bytes,
+            aspect_ratio: image.width() as f32 / image.height() as f32,
+        })
+    }
+
+    pub(super) fn annotation(&self, page: usize, start: (f32, f32), end: (f32, f32)) -> Annotation {
+        let mut rect = super::state::rect_between(start, end);
+        if rect.w <= 2. || rect.h <= 2. {
+            rect = PdfRect::new(start.0, start.1, 150., 50.);
+        }
+        let width = rect.w.min(rect.h * self.aspect_ratio);
+        let height = width / self.aspect_ratio;
+        Annotation::Image {
+            page,
+            rect: PdfRect::new(rect.x, rect.y, width, height),
+            bytes: self.bytes.clone(),
+        }
+    }
 }
 
 pub(super) struct SignatureDialog {
@@ -20,6 +60,7 @@ pub(super) struct SignatureDialog {
     strokes: Vec<Vec<(f32, f32)>>,
     drawing: bool,
     bounds: Rc<Cell<Bounds<Pixels>>>,
+    error: Option<String>,
 }
 
 impl EditorView {
@@ -51,6 +92,7 @@ impl EditorView {
                     });
                 }
             }
+
             Ok(Ok(None)) => {}
             Ok(Err(e)) => {
                 let _ = this.update_in(cx, |this, _, cx| {
@@ -74,6 +116,7 @@ impl EditorView {
             strokes: Vec::new(),
             drawing: false,
             bounds: Rc::new(Cell::new(Bounds::default())),
+            error: None,
         });
         cx.notify();
     }
@@ -192,7 +235,14 @@ impl EditorView {
                                 })),
                         )
                         .child("Or type your name:")
-                        .child(Input::new(&dialog.input))
+                        .child(
+                            div()
+                                .debug_selector(|| "editor-signature-input".to_string())
+                                .child(Input::new(&dialog.input)),
+                        )
+                        .when_some(dialog.error.clone(), |el, error| {
+                            el.child(div().text_color(theme::danger()).child(error))
+                        })
                         .child(
                             div()
                                 .flex()
@@ -200,24 +250,29 @@ impl EditorView {
                                 .child(
                                     Button::new("use-sign")
                                         .label("Use signature")
+                                        .debug_selector(|| "editor-use-signature".to_string())
                                         .primary()
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            let Some(dialog) = this.signature.take() else {
+                                            let Some(mut dialog) = this.signature.take() else {
                                                 return;
                                             };
                                             let typed = dialog.input.read(cx).value().to_string();
                                             if dialog.strokes.iter().any(|s| s.len() > 1) {
                                                 this.pending_signature =
                                                     Some(Signature::Drawn(dialog.strokes));
-                                            } else if !typed.trim().is_empty() {
-                                                this.pending_signature =
-                                                    Some(Signature::Typed(typed));
                                             } else {
-                                                this.error =
-                                                    Some("Draw or type a signature first.".into());
-                                                this.signature = Some(dialog);
-                                                cx.notify();
-                                                return;
+                                                match TypedSignature::new(&typed) {
+                                                    Ok(signature) => {
+                                                        this.pending_signature =
+                                                            Some(Signature::Typed(signature));
+                                                    }
+                                                    Err(error) => {
+                                                        dialog.error = Some(error);
+                                                        this.signature = Some(dialog);
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                }
                                             }
                                             this.tool = Tool::Sign;
                                             this.error = Some(
@@ -238,5 +293,63 @@ impl EditorView {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn typed_signature_preserves_aspect_and_survives_save() {
+        let signature = TypedSignature::new("Ada Lovelace").unwrap();
+        let annotation = signature.annotation(0, (200., 200.), (200., 200.));
+        let Annotation::Image { rect, bytes, .. } = &annotation else {
+            panic!("typed signature must be an image");
+        };
+        let png = image::load_from_memory(bytes).unwrap();
+        assert!((rect.w / rect.h - png.width() as f32 / png.height() as f32).abs() < 0.001);
+        assert!(rect.w <= 150. && rect.h <= 50.);
+
+        let Annotation::Image { rect: dragged, .. } =
+            signature.annotation(0, (300., 260.), (200., 200.))
+        else {
+            unreachable!();
+        };
+        assert_eq!((dragged.x, dragged.y), (200., 200.));
+        assert!(dragged.w <= 100. && dragged.h <= 60.);
+        assert!((dragged.w / dragged.h - signature.aspect_ratio).abs() < 0.001);
+
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample.pdf");
+        let mut document = folio_core::PdfDocument::open(&path).unwrap();
+        let original = document.render_page(0, 1.).unwrap();
+        document.apply_annotations(&[annotation]).unwrap();
+        super::super::toolbar::with_temporary_pdf(|path| {
+            document.save(path).map_err(|error| error.to_string())?;
+            let reopened =
+                folio_core::PdfDocument::open(path).map_err(|error| error.to_string())?;
+            let saved = reopened
+                .render_page(0, 1.)
+                .map_err(|error| error.to_string())?;
+            let changed = (200..250)
+                .flat_map(|y| (200..350).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let offset = (y * saved.width as usize + x) * 4;
+                    u16::from(saved.rgba[offset]) + 30 < u16::from(original.rgba[offset])
+                })
+                .count();
+            if changed < 10 {
+                return Err("Saved signature is not visible at the placement position".into());
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_blank_typed_signature() {
+        assert!(TypedSignature::new("  ").is_err());
     }
 }

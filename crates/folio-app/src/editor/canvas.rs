@@ -3,7 +3,8 @@ use crate::theme;
 use folio_core::RenderedPage;
 use gpui::{
     Bounds, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    RenderImage, StatefulInteractiveElement, Styled, Window, canvas, div, img, px,
+    RenderImage, StatefulInteractiveElement, Styled, Window, canvas, div, img,
+    prelude::FluentBuilder, px,
 };
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use image::{Frame, RgbaImage};
@@ -152,29 +153,90 @@ impl EditorView {
                 },
             )
             .absolute()
+            .top_0()
+            .left_0()
             .size_full();
             let input = self
                 .text_edit
                 .as_ref()
                 .filter(|edit| edit.page == page)
                 .map(|edit| {
+                    let mut input = gpui_component::input::Input::new(&edit.input);
+                    let mut container = div()
+                        .absolute()
+                        .debug_selector(|| "editor-text-input".to_string())
+                        .left(px(edit.rect.x * zoom))
+                        .top(px(edit.rect.y * zoom));
+                    if let Some(span) = &edit.span {
+                        let fonts = cx.text_system().all_font_names();
+                        let family = fonts
+                            .iter()
+                            .find(|name| name.eq_ignore_ascii_case(&span.font.family))
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                if span.font.monospace {
+                                    "Menlo".into()
+                                } else if span.font.serif {
+                                    "Times New Roman".into()
+                                } else {
+                                    "Helvetica".into()
+                                }
+                            });
+                        container = container
+                            .w(px(edit.rect.w * zoom))
+                            .h(px(edit.rect.h * zoom))
+                            .bg(gpui::white());
+                        input = input
+                            .appearance(false)
+                            .size_full()
+                            .px_0()
+                            .py_0()
+                            .font_family(family)
+                            .font_weight(if span.font.bold {
+                                gpui::FontWeight::BOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_size(px(span.size * zoom))
+                            .text_color(super::overlay::color(span.color))
+                            .when(span.font.italic, |input| input.italic());
+                    } else {
+                        container = container.w(px((edit.rect.w * zoom).max(120.)));
+                    }
+                    container.child(input)
+                });
+            let hover = self
+                .hovered_span
+                .as_ref()
+                .filter(|span| span.page == page && self.text_edit.is_none())
+                .map(|span| {
                     div()
                         .absolute()
-                        .left(px(edit.rect.x * zoom))
-                        .top(px(edit.rect.y * zoom))
-                        .w(px((edit.rect.w * zoom).max(120.)))
-                        .child(gpui_component::input::Input::new(&edit.input))
+                        .left(px(span.rect.x * zoom))
+                        .top(px(span.rect.y * zoom))
+                        .w(px(span.rect.w * zoom))
+                        .h(px(span.rect.h * zoom))
+                        .bg(gpui::rgba(0x66aaff33))
+                        .border_1()
+                        .border_color(theme::accent())
                 });
             let origin_down = origin.clone();
             let origin_move = origin.clone();
             let origin_up = origin.clone();
             let origin_out = origin;
-            let page_element = div().id(("pdf-page", page)).relative().flex_shrink_0()
+            let page_element = div().id(("pdf-page", page)).debug_selector(move || format!("editor-page-{page}")).relative().flex_shrink_0()
                 .w(px(page_width)).h(px(page_height)).bg(gpui::white())
                 .child(img(image).w(px(page_width)).h(px(page_height)))
                 .child(overlay)
                 .children(visuals)
+                .children(hover)
                 .children(input)
+                .on_hover(cx.listener(move |this, hovered, _, cx| {
+                    if !hovered && this.hovered_span.as_ref().is_some_and(|span| span.page == page) {
+                        this.hovered_span = None;
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                     this.page_down(page, event.position, origin_down.get(), window, cx);
                 }))

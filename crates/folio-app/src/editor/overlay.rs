@@ -1,17 +1,18 @@
+use super::textedit::TextEditApi;
 use super::{EditorView, Gesture, TextEdit, Tool, state};
 use crate::theme;
 use folio_core::{Annotation, Color, FieldKind, FontFamily, PdfRect};
 use gpui::{
-    AppContext, Bounds, Context, Image, ImageFormat, IntoElement, ParentElement, PathBuilder,
-    Pixels, Point, Styled, Window, div, fill, img, point, prelude::FluentBuilder, px, quad, rgba,
-    size,
+    AppContext, Bounds, Context, Image, ImageFormat, InteractiveElement, IntoElement,
+    ParentElement, PathBuilder, Pixels, Point, Styled, Window, div, fill, img, point,
+    prelude::FluentBuilder, px, quad, rgba, size,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
     input::InputState,
 };
 
-fn color(c: Color) -> gpui::Rgba {
+pub(super) fn color(c: Color) -> gpui::Rgba {
     rgba(((c.r as u32) << 24) | ((c.g as u32) << 16) | ((c.b as u32) << 8) | c.a as u32)
 }
 
@@ -264,6 +265,12 @@ impl EditorView {
                 color,
                 width,
             }),
+            Tool::Sign => match &self.pending_signature {
+                Some(super::signature::Signature::Typed(signature)) => {
+                    Some(signature.annotation(page, *start, *current))
+                }
+                _ => None,
+            },
             Tool::TextField | Tool::Checkbox => Some(Annotation::FormField {
                 page,
                 rect,
@@ -321,27 +328,24 @@ impl EditorView {
             self.begin_text(
                 page,
                 PdfRect::new(at.0, at.1, 180., self.font_size * 1.5),
-                None,
                 String::new(),
                 self.font_size,
+                None,
                 window,
                 cx,
             );
         } else if self.tool == Tool::EditText {
-            match self.document.as_ref().unwrap().text_runs(page) {
-                Ok(runs) => {
-                    if let Some(run) = runs.into_iter().find(|r| r.rect.contains(at.0, at.1)) {
-                        self.begin_text(
-                            page,
-                            run.rect,
-                            Some(run.rect),
-                            run.text,
-                            run.font_size,
-                            window,
-                            cx,
-                        );
-                    }
-                }
+            match self.document.as_ref().unwrap().span_at(page, at.0, at.1) {
+                Ok(Some(span)) => self.begin_text(
+                    page,
+                    span.rect,
+                    span.text.clone(),
+                    span.size,
+                    Some(span),
+                    window,
+                    cx,
+                ),
+                Ok(None) => {}
                 Err(e) => self.error = Some(format!("Could not read page text: {e}")),
             }
         } else if self.tool != Tool::Sign || self.pending_signature.is_some() {
@@ -359,9 +363,9 @@ impl EditorView {
         &mut self,
         page: usize,
         rect: PdfRect,
-        original: Option<PdfRect>,
         text: String,
         font_size: f32,
+        span: Option<super::textedit::TextSpan>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -370,14 +374,24 @@ impl EditorView {
         self.text_edit = Some(TextEdit {
             page,
             rect,
-            original,
             font_size,
             input,
+            span,
         });
+        cx.on_next_frame(window, |this, window, cx| {
+            if let Some(edit) = &this.text_edit {
+                edit.input.update(cx, |input, cx| input.focus(window, cx));
+            }
+        });
+        self.hovered_span = None;
+        self.edit_badge = None;
     }
 
     pub(super) fn text_editor(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let edit = self.text_edit.as_ref()?;
+        if edit.span.is_some() {
+            return None;
+        }
         Some(
             div()
                 .flex()
@@ -394,18 +408,12 @@ impl EditorView {
                 .child(
                     Button::new("apply-text")
                         .label("Place text")
+                        .debug_selector(|| "editor-place-text".to_string())
                         .primary()
                         .on_click(cx.listener(|this, _, window, cx| {
                             if let Some(edit) = this.text_edit.take() {
                                 let text = edit.input.read(cx).value().to_string();
                                 this.checkpoint();
-                                if let Some(rect) = edit.original {
-                                    this.annotations.push(Annotation::Whiteout {
-                                        page: edit.page,
-                                        rect,
-                                        color: Color::WHITE,
-                                    });
-                                }
                                 this.annotations.push(Annotation::Text {
                                     page: edit.page,
                                     rect: edit.rect,
@@ -444,6 +452,27 @@ impl EditorView {
         bounds: Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        if self.tool == Tool::EditText && self.text_edit.is_none() {
+            let at = local(position, bounds, self.zoom);
+            match self.document.as_ref().unwrap().span_at(page, at.0, at.1) {
+                Ok(span) => {
+                    let old = self.hovered_span.as_ref().map(|s| (s.page, s.rect));
+                    let new = span.as_ref().map(|s| (s.page, s.rect));
+                    if old != new {
+                        self.hovered_span = span;
+                        cx.notify();
+                    }
+                }
+                Err(error) => {
+                    let message = format!("Could not read page text: {error}");
+                    if self.error.as_deref() != Some(&message) {
+                        self.error = Some(message);
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
         if self.gesture.is_none() {
             return;
         }
@@ -463,6 +492,63 @@ impl EditorView {
             }
         } else if let Some(Gesture::Transform { current, .. }) = &mut self.gesture {
             *current = at;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn commit_text_span(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.text_edit.as_ref() else {
+            return;
+        };
+        let Some(span) = edit.span.as_ref() else {
+            return;
+        };
+        let text = edit.input.read(cx).value().to_string();
+        if text == span.text {
+            self.text_edit = None;
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let id = span.id.clone();
+        let document = self
+            .document
+            .as_ref()
+            .expect("text edit requires a document");
+        if let Err(error) = document.preview_edit(&id, &text) {
+            self.error = Some(format!("Could not preview text edit: {error}"));
+            cx.notify();
+            return;
+        }
+        let previous = match self.document_history() {
+            Ok(history) => history,
+            Err(error) => {
+                self.error = Some(format!("Could not record text history: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        match self.document.as_mut().unwrap().edit_span(&id, &text) {
+            Ok(outcome) => {
+                self.undo.push(previous);
+                self.redo.clear();
+                self.cache.clear();
+                self.cached_scales.clear();
+                self.dirty = true;
+                self.error = None;
+                self.edit_badge = Some(if outcome.font_preserved {
+                    "Original font".into()
+                } else {
+                    format!(
+                        "Substituted: {} for {}",
+                        outcome.substitute_font.as_deref().unwrap_or("unknown font"),
+                        outcome.substituted_chars.iter().collect::<String>()
+                    )
+                });
+                self.text_edit = None;
+                self.focus.focus(window, cx);
+            }
+            Err(error) => self.error = Some(format!("Could not edit text: {error}")),
         }
         cx.notify();
     }
@@ -581,20 +667,9 @@ impl EditorView {
                             state::set_bounds(&mut a, dest);
                             Some(a)
                         }
-                        Some(super::signature::Signature::Typed(text)) => Some(Annotation::Text {
-                            page,
-                            rect: if rect.w <= 2. || rect.h <= 2. {
-                                PdfRect::new(start.0, start.1, 150., 50.)
-                            } else {
-                                rect
-                            },
-                            text,
-                            font_size: 28.,
-                            color: Color::BLACK,
-                            font: FontFamily::Times,
-                            bold: false,
-                            italic: true,
-                        }),
+                        Some(super::signature::Signature::Typed(signature)) => {
+                            Some(signature.annotation(page, start, at))
+                        }
                         None => None,
                     },
                     Tool::TextField | Tool::Checkbox => match self.next_field_name() {

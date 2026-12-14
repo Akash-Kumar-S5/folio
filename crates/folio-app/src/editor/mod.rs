@@ -4,6 +4,9 @@ mod overlay;
 mod sidebar;
 mod signature;
 mod state;
+#[cfg(test)]
+mod tests;
+mod textedit;
 mod toolbar;
 
 use crate::app::FolioApp;
@@ -22,9 +25,9 @@ use std::{
 struct TextEdit {
     page: usize,
     rect: PdfRect,
-    original: Option<PdfRect>,
     font_size: f32,
     input: Entity<InputState>,
+    span: Option<textedit::TextSpan>,
 }
 
 enum Gesture {
@@ -76,6 +79,8 @@ pub struct EditorView {
     focus: FocusHandle,
     gesture: Option<Gesture>,
     text_edit: Option<TextEdit>,
+    hovered_span: Option<textedit::TextSpan>,
+    edit_badge: Option<String>,
     image_bytes: Option<Vec<u8>>,
     signature: Option<signature::SignatureDialog>,
     pending_signature: Option<signature::Signature>,
@@ -104,7 +109,11 @@ impl EditorView {
             undo: Vec::new(),
             redo: Vec::new(),
             selected: None,
-            tool: if sign_mode { Tool::Sign } else { Tool::Select },
+            tool: if sign_mode {
+                Tool::Sign
+            } else {
+                Tool::EditText
+            },
             page: 0,
             zoom: 1.0,
             dirty: false,
@@ -119,6 +128,8 @@ impl EditorView {
             focus,
             gesture: None,
             text_edit: None,
+            hovered_span: None,
+            edit_badge: None,
             image_bytes: None,
             signature: None,
             pending_signature: None,
@@ -217,6 +228,8 @@ impl EditorView {
             self.redo.push(inverse);
         }
         self.selected = None;
+        self.hovered_span = None;
+        self.edit_badge = None;
         self.dirty = true;
     }
 
@@ -276,6 +289,23 @@ impl Render for EditorView {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this
+                    .text_edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.span.is_some())
+                {
+                    if event.keystroke.key == "escape" {
+                        this.text_edit = None;
+                        this.focus.focus(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if event.keystroke.key == "enter" {
+                        this.commit_text_span(window, cx);
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(toolbar)
             .child(properties)
@@ -290,6 +320,16 @@ impl Render for EditorView {
                 )
             })
             .when_some(editor, |el, editor| el.child(editor))
+            .when_some(self.edit_badge.clone(), |el, badge| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .text_sm()
+                        .bg(crate::theme::surface_alt())
+                        .child(badge),
+                )
+            })
             .child(
                 div()
                     .flex_1()

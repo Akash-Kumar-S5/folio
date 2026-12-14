@@ -58,6 +58,10 @@ impl RecentEntry {
 }
 
 pub(crate) fn recent_json_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(override_path) = test_recent_override().lock().ok().and_then(|g| g.clone()) {
+        return Some(override_path);
+    }
     std::env::var_os("HOME").map(|home| {
         PathBuf::from(home)
             .join("Library")
@@ -65,6 +69,13 @@ pub(crate) fn recent_json_path() -> Option<PathBuf> {
             .join("Folio")
             .join("recent.json")
     })
+}
+
+#[cfg(test)]
+fn test_recent_override() -> &'static std::sync::Mutex<Option<PathBuf>> {
+    static OVERRIDE: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
+        std::sync::OnceLock::new();
+    OVERRIDE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
 pub(crate) fn load_recent_files() -> Vec<RecentEntry> {
@@ -550,6 +561,7 @@ impl HomeView {
             .child(
                 div()
                     .id("hero-drop-zone")
+                    .debug_selector(|| "hero-drop-zone".into())
                     .w_full()
                     .py_8()
                     .px_6()
@@ -1009,5 +1021,65 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].path, PathBuf::from("/tmp/a.pdf"));
         assert_eq!(parsed[1].path, PathBuf::from("/tmp/b.pdf"));
+    }
+
+    #[gpui::test]
+    fn hero_drop_pdf_navigates_to_editor(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, FileDropEvent};
+        use gpui_component::Root;
+
+        let tmp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp/folio-home-tests");
+        let _ = fs::create_dir_all(&tmp_dir);
+        let recent_override = tmp_dir.join("recent.json");
+        let _ = fs::remove_file(&recent_override);
+        *test_recent_override().lock().unwrap() = Some(recent_override.clone());
+
+        let sample_pdf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/sample.pdf")
+            .canonicalize()
+            .expect("fixtures/sample.pdf exists");
+
+        cx.update(gpui_component::init);
+
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|cx| FolioApp::new(window, cx));
+            Root::new(app, window, cx)
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let drop_bounds = cx
+            .debug_bounds("hero-drop-zone")
+            .expect("HomeView hero-drop-zone should be rendered");
+        let drop_pos = drop_bounds.center();
+
+        let mut dropped_paths = ExternalPaths::default();
+        dropped_paths.0.push(sample_pdf.clone());
+
+        cx.simulate_event(FileDropEvent::Entered {
+            position: drop_pos,
+            paths: dropped_paths,
+        });
+        cx.simulate_event(FileDropEvent::Submit { position: drop_pos });
+        cx.simulate_event(FileDropEvent::Ended);
+        cx.run_until_parked();
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(
+            cx.debug_bounds("hero-drop-zone").is_none(),
+            "dropping a PDF on HomeView should navigate away from Home to Editor"
+        );
+        cx.update(|window, cx| {
+            assert!(
+                window.focused(cx).is_some(),
+                "EditorView should focus its handle after Home navigates to OpenEditor"
+            );
+        });
+
+        let entries = load_recent_files();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, sample_pdf);
+        *test_recent_override().lock().unwrap() = None;
     }
 }

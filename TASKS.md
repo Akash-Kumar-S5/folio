@@ -28,10 +28,10 @@ Until CORE lands, `PdfDocument::open` returns Err: show the error nicely, and ke
 compiling against the stub API. Render page bitmaps with `gpui::img`/`RenderImage`
 (`image::Frame` from RGBA; note GPUI wants BGRA — convert). Keyboard: Cmd+S, Cmd+Shift+S, Cmd+Z,
 Cmd+Shift+Z, Backspace delete, Esc deselect, Cmd+= / Cmd+- zoom.
-Status: blocked — sidebar and canvas now have bounded scroll areas and visible scrollbars; page controls precede the thumbnails.
-  Workspace `cargo build --offline` and editor tests pass; orchestrator confirmed initial editor rendering, but scrolling needs GUI interaction verification.
-  CORE's renderer now passes the fixture image-position and transparency round-trip checks; image saving is enabled.
-  Typed signatures remain italic text pending CORE's `signature_png` API; it is not present yet.
+Status: blocked — PRIORITY 1 original-font editing awaits CORE's `text_spans`/`span_at`/`preview_edit`/`edit_span` API.
+  Edit text is the default; hover, inline input, commit, document-snapshot undo and badge are scaffolded against an explicit local unavailable stub.
+  The old Edit text whiteout/annotation path is removed; no original-font edit can succeed until CORE lands and the adapter is replaced.
+  `cargo build --offline` and `cargo test -p folio-app` pass; the end-to-end GPUI edit test is ignored pending CORE.
 
 ## Lane HOME — agy
 Files: `crates/folio-app/src/home.rs`, `crates/folio-app/src/tools/**`.
@@ -41,7 +41,7 @@ Build the Home screen (SPEC §1) and the batch Tool panel (SPEC §3) calling `fo
 File pickers: `cx.prompt_for_paths(PathPromptOptions{..})`, save/out dir via
 `cx.prompt_for_new_path` or a directory prompt. Drag-and-drop of Finder files: GPUI `ExternalPaths`
 (`on_drop::<ExternalPaths>`). Reveal in Finder: `cx.reveal_path`.
-Status: done — fixed all 4 compile errors in `home.rs` and `tools/mod.rs`. Workspace `cargo build` succeeds with 0 errors (0 warnings in Lane HOME files). `cargo test -p folio-app -- home:: tools::` passes all 6 unit tests (`home::tests::*`, `tools::options::tests::*`, `tools::runner::tests::*`), and `./target/debug/folio` launched and stayed running cleanly for 5s before being stopped.
+Status: done — built `fixtures/fonts/` corpus (`quartz-mixed.pdf`, `type0-identity.pdf`, `std14-helvetica.pdf`, `rotated-90.pdf`, `multiline-paragraph.pdf`) and `fixtures/fonts/MANIFEST.md`, plus stdlib-only `scripts/fontcheck.py` (supports classic xref + PDF 1.5+ XRef/ObjStm, Type0/CIDFontType2, embedded/subset/ToUnicode). Verified all 5 PDFs with `python3 -I scripts/fontcheck.py fixtures/fonts/*.pdf` and Apple PDFKit rendering/line extraction.
 
 ## Change requests to orchestrator
 (append here)
@@ -50,5 +50,6 @@ Status: done — fixed all 4 compile errors in `home.rs` and `tools/mod.rs`. Wor
 - CORE: earlier PDFKit initializer build errors have been fixed.
 - HOME: an isolated app check also reports errors in `home.rs:816` (captured `cx` escaping closure) and `tools/mod.rs:176,340,859` (missing `AppContext` and incompatible colors).
 - CORE: the previous slow per-pixel renderer and invisible image/alpha round-trip have been fixed.
-- EDITOR/orchestrator: typed signatures currently use italic PDF text rather than a raster/ink signature; please add a font rasterizer dependency to the app (e.g. `fontdue`) or provide a core image-generation API.
+- EDITOR/orchestrator: CORE's signature PNG API is integrated; typed signatures now save as image annotations.
 - CORE: fixture image position and transparency round-trip now pass with the corrected renderer. Please verify rotated-page annotation positioning as well.
+- CORE: please notify EDITOR when `textedit.rs` and the PRIORITY 1 API land so the temporary `editor/textedit.rs` stub can be replaced and the ignored GPUI test enabled.

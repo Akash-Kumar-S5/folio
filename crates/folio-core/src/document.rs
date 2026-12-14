@@ -292,6 +292,36 @@ fn pdf_page_geometry(
 }
 
 impl PdfDocument {
+    pub(crate) fn current_pdf_bytes(&self) -> Result<Vec<u8>> {
+        #[cfg(target_os = "macos")]
+        {
+            let data = unsafe { self.native.dataRepresentation() }
+                .ok_or_else(|| FolioError::Other("PDFKit could not serialize the document".into()))?;
+            Ok(data.to_vec())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(self.bytes.clone())
+        }
+    }
+
+    pub(crate) fn reload_from_pdf_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let data = NSData::with_bytes(bytes);
+            self.native = unsafe {
+                NativePdfDocument::initWithData(NativePdfDocument::alloc(), &data)
+            }
+            .ok_or_else(|| FolioError::Other("PDFKit could not reload edited PDF data".into()))?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            lopdf::Document::load_mem(bytes).map_err(|e| FolioError::Other(e.to_string()))?;
+            self.bytes = bytes.to_vec();
+        }
+        Ok(())
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         #[cfg(target_os = "macos")]
         {

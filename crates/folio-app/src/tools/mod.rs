@@ -292,7 +292,33 @@ impl ToolView {
         cx.notify();
     }
 
-    fn run_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    #[cfg(test)]
+    pub(crate) fn set_output_path_for_test(&mut self, path: PathBuf) {
+        self.output_path = Some(path);
+        self.custom_output = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn options_mut(&mut self) -> &mut ToolOptions {
+        &mut self.options
+    }
+
+    #[cfg(test)]
+    pub(crate) fn result(&self) -> Option<&ToolRunResult> {
+        self.result.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn error(&self) -> Option<&SharedString> {
+        self.error.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub(crate) fn run_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.running {
             return;
         }
@@ -845,6 +871,7 @@ impl ToolView {
                     .child(
                         div()
                             .id("run-tool-btn")
+                            .debug_selector(|| "run-tool-btn".into())
                             .px_5()
                             .py_2p5()
                             .rounded(px(theme::RADIUS))
@@ -1062,3 +1089,6 @@ impl Render for ToolView {
             )
     }
 }
+
+#[cfg(test)]
+mod tests;

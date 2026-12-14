@@ -175,6 +175,7 @@ impl EditorView {
                     .children(Tool::ALL.into_iter().map(|tool| {
                         Button::new(tool.label())
                             .label(tool.label())
+                            .debug_selector(move || format!("editor-tool-{}", tool.label()))
                             .small()
                             .disabled(!enabled)
                             .when(self.tool == tool, |b| b.primary())
@@ -187,6 +188,7 @@ impl EditorView {
                                 } else {
                                     this.tool = tool;
                                     this.selected = None;
+                                    this.hovered_span = None;
                                     cx.notify();
                                 }
                             }))
