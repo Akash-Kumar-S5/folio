@@ -72,6 +72,7 @@ pub struct EditorView {
     cached_scales: VecDeque<u32>,
     page_origins: HashMap<usize, std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>>,
     scroll: ScrollHandle,
+    sidebar_scroll: ScrollHandle,
     focus: FocusHandle,
     gesture: Option<Gesture>,
     text_edit: Option<TextEdit>,
@@ -114,6 +115,7 @@ impl EditorView {
             cached_scales: VecDeque::new(),
             page_origins: HashMap::new(),
             scroll: ScrollHandle::new(),
+            sidebar_scroll: ScrollHandle::new(),
             focus,
             gesture: None,
             text_edit: None,
@@ -288,7 +290,15 @@ impl Render for EditorView {
                 )
             })
             .when_some(editor, |el, editor| el.child(editor))
-            .child(div().flex_1().min_h_0().flex().child(sidebar).child(canvas))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .flex()
+                    .child(sidebar)
+                    .child(canvas),
+            )
             .when_some(signature, |el, signature| el.child(signature))
     }
 }

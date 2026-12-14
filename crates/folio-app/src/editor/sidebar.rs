@@ -7,6 +7,7 @@ use gpui::{
 use gpui_component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
+    scroll::{Scrollbar, ScrollbarMode},
 };
 
 #[derive(Clone, Copy)]
@@ -75,52 +76,61 @@ impl EditorView {
             .w(px(180.))
             .flex_shrink_0()
             .h_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_2()
+            .min_h_0()
+            .relative()
             .bg(theme::surface_alt())
-            .child(div().child("Pages"))
             .child(
                 div()
                     .id("thumb-scroll")
-                    .flex_1()
-                    .min_h_0()
+                    .size_full()
                     .overflow_y_scroll()
+                    .track_scroll(&self.sidebar_scroll)
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .p_2()
+                    .child(div().flex_shrink_0().child("Pages"))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .gap_1()
+                            .child(button("rotate", "Rotate", Operation::Rotate, count == 0))
+                            .child(button("delete", "Delete", Operation::Delete, count <= 1)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .gap_1()
+                            .child(button(
+                                "insert",
+                                "+ Blank",
+                                Operation::Insert,
+                                self.document.is_none(),
+                            ))
+                            .child(button(
+                                "up",
+                                "↑",
+                                Operation::Up,
+                                count == 0 || self.page == 0,
+                            ))
+                            .child(button(
+                                "down",
+                                "↓",
+                                Operation::Down,
+                                count == 0 || self.page + 1 >= count,
+                            )),
+                    )
                     .children(thumbnails),
             )
             .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(button("rotate", "Rotate", Operation::Rotate, count == 0))
-                    .child(button("delete", "Delete", Operation::Delete, count <= 1)),
-            )
-            .child(div().flex().gap_1().child(button(
-                "insert",
-                "+ Blank",
-                Operation::Insert,
-                self.document.is_none(),
-            )))
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(button(
-                        "up",
-                        "↑",
-                        Operation::Up,
-                        count == 0 || self.page == 0,
-                    ))
-                    .child(button(
-                        "down",
-                        "↓",
-                        Operation::Down,
-                        count == 0 || self.page + 1 >= count,
-                    )),
+                div().absolute().inset_0().child(
+                    Scrollbar::vertical(&self.sidebar_scroll)
+                        .id("sidebar-scrollbar")
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout(),
+                ),
             )
     }
 

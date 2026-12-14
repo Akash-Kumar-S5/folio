@@ -31,6 +31,17 @@ fn document_open_measure_render_and_text() {
         image.rgba.len(),
         image.width as usize * image.height as usize * 4
     );
+    let first_dark_row = (0..image.height as usize)
+        .find(|&y| {
+            image.rgba[y * image.width as usize * 4..(y + 1) * image.width as usize * 4]
+                .chunks_exact(4)
+                .any(|px| px[0] < 96 && px[1] < 96 && px[2] < 96)
+        })
+        .expect("sample page should contain dark text");
+    assert!(
+        first_dark_row < image.height as usize / 4,
+        "first dark row {first_dark_row} is not in the top quarter"
+    );
     assert!(d.page_text(0).is_ok());
     assert!(d.text_runs(0).is_ok());
     assert!(d.page_size(99).is_err());
@@ -139,7 +150,7 @@ fn annotations_save_and_reopen() {
         .unwrap()
         .render_page(0, 1.0)
         .unwrap();
-    let center = ((422 * rendered.width as usize) + 250) * 4;
+    let center = ((370 * rendered.width as usize) + 250) * 4;
     assert!(rendered.rgba[center] > 245);
     assert!(
         (100..=160).contains(&rendered.rgba[center + 1]),
@@ -157,7 +168,25 @@ fn annotations_save_and_reopen() {
 fn page_operations_and_save() {
     let out = scratch("pages").join("pages.pdf");
     let mut d = PdfDocument::open(&fixture()).unwrap();
+    let original_size = d.page_size(0).unwrap();
     d.rotate_page(0, 90).unwrap();
+    let rotated_size = d.page_size(0).unwrap();
+    assert!((rotated_size.width - original_size.height).abs() < 1.0);
+    assert!((rotated_size.height - original_size.width).abs() < 1.0);
+    for run in d.text_runs(0).unwrap() {
+        assert!(run.rect.x >= 0.0 && run.rect.y >= 0.0, "{run:?}");
+        assert!(
+            run.rect.x + run.rect.w <= rotated_size.width + 1.0,
+            "{run:?}"
+        );
+        assert!(
+            run.rect.y + run.rect.h <= rotated_size.height + 1.0,
+            "{run:?}"
+        );
+    }
+    let rendered = d.render_page(0, 0.5).unwrap();
+    assert_eq!(rendered.width, (rotated_size.width * 0.5).round() as u32);
+    assert_eq!(rendered.height, (rotated_size.height * 0.5).round() as u32);
     d.move_page(0, 2).unwrap();
     d.insert_blank_page(1).unwrap();
     assert_eq!(d.page_count(), 4);
@@ -165,6 +194,34 @@ fn page_operations_and_save() {
     assert_eq!(d.page_count(), 3);
     d.save(&out).unwrap();
     assert_eq!(PdfDocument::open(&out).unwrap().page_count(), 3);
+}
+
+#[test]
+fn rotated_annotations_use_displayed_top_left_coordinates() {
+    let mut d = PdfDocument::open(&fixture()).unwrap();
+    d.rotate_page(0, 90).unwrap();
+    let size = d.page_size(0).unwrap();
+    d.apply_annotations(&[Annotation::Rect {
+        page: 0,
+        rect: PdfRect::new(12., 18., 30., 24.),
+        stroke: Color::RED,
+        fill: Some(Color::RED),
+        width: 0.,
+    }])
+    .unwrap();
+    let image = d.render_page(0, 1.0).unwrap();
+    assert_eq!(image.width, size.width.round() as u32);
+    let pixel = ((30 * image.width as usize) + 24) * 4;
+    assert!(
+        image.rgba[pixel] > 170,
+        "pixel: {:?}",
+        &image.rgba[pixel..pixel + 4]
+    );
+    assert!(
+        image.rgba[pixel + 1] < 100,
+        "pixel: {:?}",
+        &image.rgba[pixel..pixel + 4]
+    );
 }
 
 #[test]
@@ -186,7 +243,41 @@ fn file_operations() {
     let marked = dir.join("marked.pdf");
     ops::watermark(&fixture(), &WatermarkSpec::default(), &marked).unwrap();
     assert_eq!(ops::page_count(&marked).unwrap(), 3);
+    let horizontal = dir.join("horizontal.pdf");
+    let mut horizontal_spec = WatermarkSpec::default();
+    horizontal_spec.angle_deg = 0.0;
+    ops::watermark(&fixture(), &horizontal_spec, &horizontal).unwrap();
+    assert_ne!(
+        std::fs::read(&marked).unwrap(),
+        std::fs::read(&horizontal).unwrap()
+    );
     assert!(ops::rotate(&fixture(), 45, None, &rotated).is_err());
+
+    let mut image = image::RgbImage::new(160, 160);
+    let mut seed = 1u32;
+    for pixel in image.pixels_mut() {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *pixel = image::Rgb([(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8]);
+    }
+    let source_image = dir.join("noise.png");
+    image.save(&source_image).unwrap();
+    let image_pdf = dir.join("noise.pdf");
+    convert::images_to_pdf(&[source_image], &image_pdf).unwrap();
+    let mut compressed_sizes = Vec::new();
+    for (name, level) in [
+        ("low", CompressLevel::Low),
+        ("medium", CompressLevel::Medium),
+        ("high", CompressLevel::High),
+    ] {
+        let output = dir.join(format!("{name}.pdf"));
+        compressed_sizes.push(
+            ops::compress(&image_pdf, level, &output)
+                .unwrap()
+                .bytes_after,
+        );
+    }
+    assert!(compressed_sizes[0] > compressed_sizes[1]);
+    assert!(compressed_sizes[1] > compressed_sizes[2]);
 }
 
 #[test]
@@ -220,4 +311,12 @@ fn conversions() {
         assert!(convert::office_to_pdf(&txt, &office).is_err());
     }
     assert!(Path::new(&office).parent().unwrap().exists());
+    #[cfg(target_os = "macos")]
+    {
+        let signature = convert::signature_png("Ada Lovelace", 36.0, Color::BLUE).unwrap();
+        let signature = image::load_from_memory(&signature).unwrap().to_rgba8();
+        assert!(signature.width() > 40 && signature.height() > 20);
+        assert!(signature.pixels().any(|px| px[3] > 0));
+        assert!(signature.pixels().any(|px| px[3] == 0));
+    }
 }

@@ -5,6 +5,7 @@ use gpui::{
     Bounds, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
     RenderImage, StatefulInteractiveElement, Styled, Window, canvas, div, img, px,
 };
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use image::{Frame, RgbaImage};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
@@ -168,7 +169,7 @@ impl EditorView {
             let origin_move = origin.clone();
             let origin_up = origin.clone();
             let origin_out = origin;
-            pages.push(div().id(("pdf-page", page)).relative().flex_shrink_0()
+            let page_element = div().id(("pdf-page", page)).relative().flex_shrink_0()
                 .w(px(page_width)).h(px(page_height)).bg(gpui::white())
                 .child(img(image).w(px(page_width)).h(px(page_height)))
                 .child(overlay)
@@ -189,23 +190,46 @@ impl EditorView {
                     {
                         this.page_up(page, event.position, origin_out.get(), window, cx);
                     }
-                }))
-                .into_any_element());
+                }));
+            pages.push(
+                div()
+                    .w(px(page_width))
+                    .min_w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .child(page_element)
+                    .into_any_element(),
+            );
         }
         div()
-            .id("canvas-scroll")
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .h_full()
+            .relative()
             .bg(theme::canvas_bg())
-            .overflow_scroll()
-            .track_scroll(&self.scroll)
-            .p_6()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_6()
-            .children(pages)
+            .child(
+                div()
+                    .id("canvas-scroll")
+                    .size_full()
+                    .overflow_scroll()
+                    .track_scroll(&self.scroll)
+                    .p_6()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_6()
+                    .children(pages),
+            )
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::new(&self.scroll)
+                        .id("canvas-scrollbar")
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout(),
+                ),
+            )
     }
 }
 
@@ -305,13 +329,14 @@ mod tests {
             let reopened = folio_core::PdfDocument::open(path).map_err(|e| e.to_string())?;
             let rendered = reopened.render_page(0, 1.).map_err(|e| e.to_string())?;
             let offset = |x: usize, y: usize| (y * rendered.width as usize + x) * 4;
-            let red_y = (0..rendered.height as usize)
-                .find(|&y| {
-                    let i = offset(215, y);
-                    rendered.rgba[i] > 220 && rendered.rgba[i + 1] < 40 && rendered.rgba[i + 2] < 40
-                })
-                .ok_or("Opaque part of saved image is not visible")?;
-            let transparent = offset(285, red_y);
+            let red = offset(215, 250);
+            if rendered.rgba[red] < 220
+                || rendered.rgba[red + 1] > 40
+                || rendered.rgba[red + 2] > 40
+            {
+                return Err("Saved image is not visible at the expected page position".into());
+            }
+            let transparent = offset(285, 250);
             if rendered.rgba[transparent..transparent + 4]
                 != original.rgba[transparent..transparent + 4]
             {

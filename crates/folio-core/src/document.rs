@@ -89,12 +89,24 @@ fn pdf_rect_to_display(page: &PDFPage, rect: NSRect) -> PdfRect {
     let v = rect.origin.y - b.origin.y;
     let w = rect.size.width;
     let h = rect.size.height;
-    let (x, y, width, height) = match (unsafe { page.rotation() } as i32).rem_euclid(360) {
-        90 => (v, u, h, w),
-        180 => (b.size.width - u - w, v, w, h),
-        270 => (b.size.height - v - h, b.size.width - u - w, h, w),
-        _ => (u, b.size.height - v - h, w, h),
-    };
+    let (mut x, mut y, mut width, mut height) =
+        match (unsafe { page.rotation() } as i32).rem_euclid(360) {
+            90 => (v, u, h, w),
+            180 => (b.size.width - u - w, v, w, h),
+            270 => (b.size.height - v - h, b.size.width - u - w, h, w),
+            _ => (u, b.size.height - v - h, w, h),
+        };
+    // PDFSelection can report text bounds beyond a page edge, especially for rotated text.
+    // Text runs are editor hit targets, so expose only the visible displayed-page intersection.
+    let rotated = (unsafe { page.rotation() } as i32).rem_euclid(180) == 90;
+    let display_width = if rotated { b.size.height } else { b.size.width };
+    let display_height = if rotated { b.size.width } else { b.size.height };
+    let right = (x + width).clamp(0.0, display_width);
+    let bottom = (y + height).clamp(0.0, display_height);
+    x = x.clamp(0.0, display_width);
+    y = y.clamp(0.0, display_height);
+    width = (right - x).max(0.0);
+    height = (bottom - y).max(0.0);
     PdfRect::new(x as f32, y as f32, width as f32, height as f32)
 }
 
@@ -411,10 +423,9 @@ impl PdfDocument {
                     CGSize::new(width as f64, height as f64),
                 ),
             );
-            // PDFKit page drawing uses PDF's bottom-left coordinates; flip the bitmap CTM once
-            // so the returned RGBA buffer has a top-left origin like the model contract.
-            CGContext::translate_ctm(Some(&context), 0., height as f64);
-            CGContext::scale_ctm(Some(&context), scale as f64, -(scale as f64));
+            // PDFKit adjusts the drawing CTM for PDF page coordinates; in this bitmap context its
+            // copied row order is already top-first, so a second vertical flip would invert it.
+            CGContext::scale_ctm(Some(&context), scale as f64, scale as f64);
             unsafe { p.drawWithBox_toContext(PDFDisplayBox::MediaBox, &context) };
             let data = CGBitmapContextGetData(Some(&context));
             if data.is_null() {

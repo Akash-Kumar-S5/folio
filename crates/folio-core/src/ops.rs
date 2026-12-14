@@ -87,7 +87,7 @@ pub fn compress(input: &Path, level: CompressLevel, output: &Path) -> Result<Com
 
 fn recompress_images(doc: &mut lopdf::Document, level: CompressLevel) -> Result<()> {
     use image::{DynamicImage, GrayImage, RgbImage};
-    use lopdf::{Object, Stream};
+    use lopdf::Object;
     let quality = match level {
         CompressLevel::Low => 92,
         CompressLevel::Medium => 76,

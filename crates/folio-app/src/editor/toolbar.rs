@@ -359,17 +359,6 @@ impl EditorView {
             cx.notify();
             return;
         }
-        if self
-            .annotations
-            .iter()
-            .any(|a| matches!(a, Annotation::Image { .. }))
-        {
-            self.error = Some(
-                "Images cannot be saved safely while PDF render coordinates are inconsistent. Your edits are still open.".into(),
-            );
-            cx.notify();
-            return;
-        }
         let Some(document) = self.document.as_ref() else {
             return;
         };

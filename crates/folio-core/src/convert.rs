@@ -114,6 +114,95 @@ pub fn pdf_to_docx(input: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Render typed signature text into a transparent, tightly cropped PNG.
+///
+/// Uses the system script fonts in the requested order and falls back to
+/// Helvetica Oblique when neither script font is installed.
+pub fn signature_png(text: &str, font_size: f32, color: Color) -> Result<Vec<u8>> {
+    if text.is_empty() || !font_size.is_finite() || font_size <= 0.0 {
+        return Err(FolioError::Other(
+            "signature text must be non-empty and font size must be positive".into(),
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::{AnyThread, rc::Retained, runtime::AnyObject};
+        use objc2_app_kit::{
+            NSBitmapImageFileType, NSBitmapImageRep, NSCalibratedRGBColorSpace, NSColor, NSFont,
+            NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext,
+            NSStringDrawing,
+        };
+        use objc2_foundation::{NSAttributedStringKey, NSData, NSDictionary, NSPoint, NSString};
+
+        let names = ["Snell Roundhand", "Zapfino", "Helvetica-Oblique"];
+        let mut font: Option<Retained<NSFont>> = None;
+        for name in names {
+            let name = NSString::from_str(name);
+            font = NSFont::fontWithName_size(&name, font_size as f64);
+            if font.is_some() {
+                break;
+            }
+        }
+        let font =
+            font.ok_or_else(|| FolioError::Other("no signature font is available".into()))?;
+        let foreground = NSColor::colorWithSRGBRed_green_blue_alpha(
+            color.r as f64 / 255.0,
+            color.g as f64 / 255.0,
+            color.b as f64 / 255.0,
+            color.a as f64 / 255.0,
+        );
+        let keys: [&NSAttributedStringKey; 2] =
+            unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
+        let values: [&AnyObject; 2] = [&font, &foreground];
+        let attributes = NSDictionary::from_slices(&keys, &values);
+        let label = NSString::from_str(text);
+        let measured = unsafe { label.sizeWithAttributes(Some(&attributes)) };
+        let pad = (font_size as f64 * 0.15).ceil().max(1.0);
+        let width = (measured.width.ceil() + pad * 2.0).max(1.0) as isize;
+        let height = (measured.height.ceil() + pad * 2.0).max(1.0) as isize;
+        let bitmap = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                width,
+                height,
+                8,
+                4,
+                true,
+                false,
+                NSCalibratedRGBColorSpace,
+                width * 4,
+                32,
+            )
+        }
+        .ok_or_else(|| FolioError::Other("could not allocate signature bitmap".into()))?;
+        let context =
+            NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap).ok_or_else(|| {
+                FolioError::Other("could not create signature graphics context".into())
+            })?;
+        NSGraphicsContext::saveGraphicsState_class();
+        NSGraphicsContext::setCurrentContext(Some(&context));
+        unsafe {
+            label.drawAtPoint_withAttributes(NSPoint::new(pad, pad), Some(&attributes));
+        }
+        NSGraphicsContext::restoreGraphicsState_class();
+        let empty = NSDictionary::<objc2_app_kit::NSBitmapImageRepPropertyKey, AnyObject>::new();
+        let png = unsafe {
+            bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &empty)
+        }
+        .ok_or_else(|| FolioError::Other("could not encode signature PNG".into()))?;
+        let bytes: &NSData = &png;
+        Ok(bytes.to_vec())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (text, font_size, color);
+        Err(FolioError::Unsupported(
+            "signature rendering requires macOS AppKit".into(),
+        ))
+    }
+}
+
 /// Convert supported office formats using Apple's textutil and cupsfilter, or LibreOffice.
 pub fn office_to_pdf(input: &Path, output: &Path) -> Result<()> {
     let ext = input

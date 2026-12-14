@@ -19,7 +19,7 @@ Implement every function in `document.rs`, `ops.rs`, `convert.rs` with PDFKit vi
 - office_to_pdf: `textutil -convert html` then `cupsfilter` (both in macOS); pptx/xlsx via `soffice`
   if on PATH or in /Applications/LibreOffice.app, else Unsupported("Install LibreOffice ...").
 - Integration tests in `crates/folio-core/tests/` against `fixtures/sample.pdf` for each function.
-Status: PDFKit document open/render/text/save, page edits, annotations/forms, PDF operations and conversions implemented. `cargo test -p folio-core` passes (5 integration tests); `cargo build -p folio-core` passes. Untested: checkbox behavior, TIFF multipage and LibreOffice formats; watermark angle and quality-level image compression are not yet honored. Workspace `cargo build` is blocked by folio-app compile errors in `home.rs` and `tools/mod.rs`.
+Status: Implemented PDFKit document open/render/text/save, displayed top-left coordinates for rotated pages, page edits, annotations/forms (including alpha-preserving image round-trip), PDF operations, level-based JPEG image compression, rotated watermarks, conversions, and transparent typed-signature PNG rendering. The bitmap renderer uses one CoreGraphics draw/copy and the upside-down regression is covered. `cargo test -p folio-core` passes (6 integration tests). Untested: checkbox behavior, TIFF multipage and LibreOffice formats.
 
 ## Lane EDITOR — copilot
 Files: `crates/folio-app/src/editor/**` (add submodules freely).
@@ -28,10 +28,10 @@ Until CORE lands, `PdfDocument::open` returns Err: show the error nicely, and ke
 compiling against the stub API. Render page bitmaps with `gpui::img`/`RenderImage`
 (`image::Frame` from RGBA; note GPUI wants BGRA — convert). Keyboard: Cmd+S, Cmd+Shift+S, Cmd+Z,
 Cmd+Shift+Z, Backspace delete, Esc deselect, Cmd+= / Cmd+- zoom.
-Status: blocked — workspace `cargo build --offline` succeeds; editor functionality is implemented but GUI interaction remains unverified.
-  The screenshot helper cannot capture the app: macOS screen recording permission is denied; accessibility automation is also disabled.
-  CORE image round-trip now succeeds, but a render-coordinate mismatch prevents reliable placement; image saving remains guarded.
-  Typed signatures remain italic text rather than image/ink; change requests are below.
+Status: blocked — sidebar and canvas now have bounded scroll areas and visible scrollbars; page controls precede the thumbnails.
+  Workspace `cargo build --offline` and editor tests pass; orchestrator confirmed initial editor rendering, but scrolling needs GUI interaction verification.
+  CORE's renderer now passes the fixture image-position and transparency round-trip checks; image saving is enabled.
+  Typed signatures remain italic text pending CORE's `signature_png` API; it is not present yet.
 
 ## Lane HOME — agy
 Files: `crates/folio-app/src/home.rs`, `crates/folio-app/src/tools/**`.
@@ -51,4 +51,4 @@ Status: done — fixed all 4 compile errors in `home.rs` and `tools/mod.rs`. Wor
 - HOME: an isolated app check also reports errors in `home.rs:816` (captured `cx` escaping closure) and `tools/mod.rs:176,340,859` (missing `AppContext` and incompatible colors).
 - CORE: the previous slow per-pixel renderer and invisible image/alpha round-trip have been fixed.
 - EDITOR/orchestrator: typed signatures currently use italic PDF text rather than a raster/ink signature; please add a font rasterizer dependency to the app (e.g. `fontdue`) or provide a core image-generation API.
-- CORE: the image round-trip now renders, including transparency, but `render_page` appears vertically flipped relative to the displayed-coordinate contract: an image at `(200, 200, 100, 100)` on fixture page 1 appears in bitmap rows 492–591 at scale 1, rather than 200–299. This makes editor overlays disagree with saved PDF content. Please correct and verify all annotation positions and rotation.
+- CORE: fixture image position and transparency round-trip now pass with the corrected renderer. Please verify rotated-page annotation positioning as well.
