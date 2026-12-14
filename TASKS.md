@@ -28,10 +28,10 @@ Until CORE lands, `PdfDocument::open` returns Err: show the error nicely, and ke
 compiling against the stub API. Render page bitmaps with `gpui::img`/`RenderImage`
 (`image::Frame` from RGBA; note GPUI wants BGRA — convert). Keyboard: Cmd+S, Cmd+Shift+S, Cmd+Z,
 Cmd+Shift+Z, Backspace delete, Esc deselect, Cmd+= / Cmd+- zoom.
-Status: blocked — implemented page rendering, editor tools, annotation gestures, history, page operations, save flows and the unsaved guard.
-  Isolated editor tests pass, including rendering all three fixture pages; GUI interaction has not been verified end-to-end.
-  Saving image edits is blocked because the CORE image round-trip fixture test fails; typed signatures remain italic text rather than image/ink.
-  `cargo build --offline` fails in HOME-owned `home.rs` and `tools/mod.rs`; change requests are below.
+Status: blocked — workspace `cargo build --offline` succeeds; editor functionality is implemented but GUI interaction remains unverified.
+  The screenshot helper cannot capture the app: macOS screen recording permission is denied; accessibility automation is also disabled.
+  CORE image round-trip now succeeds, but a render-coordinate mismatch prevents reliable placement; image saving remains guarded.
+  Typed signatures remain italic text rather than image/ink; change requests are below.
 
 ## Lane HOME — agy
 Files: `crates/folio-app/src/home.rs`, `crates/folio-app/src/tools/**`.
@@ -49,6 +49,6 @@ Status: done — fixed all 4 compile errors in `home.rs` and `tools/mod.rs`. Wor
 - CORE: page rotation/page-size coordinates need to obey the model's displayed-coordinate contract; annotation round-tripping needs verification.
 - CORE: earlier PDFKit initializer build errors have been fixed.
 - HOME: an isolated app check also reports errors in `home.rs:816` (captured `cx` escaping closure) and `tools/mod.rs:176,340,859` (missing `AppContext` and incompatible colors).
-- CORE: rendering `fixtures/sample.pdf` at scale 2 took ~58 seconds for three pages in the fixture test; the current per-pixel AppKit color lookup blocks the GPUI thread. Please replace it with direct bitmap conversion.
-- CORE: after the latest raster-image implementation, EDITOR's `image_annotation_survives_save` fixture test still fails: applying a 100×100 red PNG, saving and reopening renders **0 red pixels**. Transparent PNGs also currently lose alpha via `.to_rgb8()`. Image save remains blocked in EDITOR.
-- EDITOR/orchestrator: typed signatures currently use italic PDF text rather than a raster/ink signature; please add a font rasterizer dependency to the app (e.g. `fontdue`) or provide a core image-generation API. Image persistence must also pass the fixture regression test before enabling signature images.
+- CORE: the previous slow per-pixel renderer and invisible image/alpha round-trip have been fixed.
+- EDITOR/orchestrator: typed signatures currently use italic PDF text rather than a raster/ink signature; please add a font rasterizer dependency to the app (e.g. `fontdue`) or provide a core image-generation API.
+- CORE: the image round-trip now renders, including transparency, but `render_page` appears vertically flipped relative to the displayed-coordinate contract: an image at `(200, 200, 100, 100)` on fixture page 1 appears in bitmap rows 492–591 at scale 1, rather than 200–299. This makes editor overlays disagree with saved PDF content. Please correct and verify all annotation positions and rotation.

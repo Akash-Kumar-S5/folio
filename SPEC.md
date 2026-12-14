@@ -49,3 +49,8 @@ another product's name, logo, text, images or code.
 - No network calls at runtime. No telemetry. No accounts. Nothing leaves the Mac.
 - Do not commit, push, or touch git. Do not install global tools. Do not run `sudo` or `rm -rf`.
 - When finished or blocked, update your lane's Status line in TASKS.md with a 3–5 line summary.
+
+## Verified gotchas (orchestrator)
+- `gpui-pre-platform` needs feature `font-kit` or NO text renders on macOS (fixed in Cargo.toml).
+- GPUI opens a hidden 500x500 helper window; screenshot the main window, not the first one.
+- Screenshot helper for agents: `scripts/shot.sh <binary> <out.png> [secs]`.

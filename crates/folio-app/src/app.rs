@@ -26,6 +26,15 @@ pub struct FolioApp {
 impl FolioApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let weak = cx.entity().downgrade();
+        // `folio file.pdf` opens the editor; `folio --sign file.pdf` opens it in sign mode.
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let sign_mode = args.iter().any(|a| a == "--sign");
+        if let Some(path) = args.iter().find(|a| !a.starts_with("--")).map(PathBuf::from) {
+            if path.is_file() {
+                let editor = cx.new(|cx| EditorView::new(weak, path, sign_mode, window, cx));
+                return Self { screen: Screen::Editor(editor) };
+            }
+        }
         let home = cx.new(|cx| HomeView::new(weak, window, cx));
         Self { screen: Screen::Home(home) }
     }

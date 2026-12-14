@@ -278,4 +278,47 @@ mod tests {
         })
         .unwrap();
     }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn transparent_image_preserves_underlying_page() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample.pdf");
+        let mut document = folio_core::PdfDocument::open(&path).unwrap();
+        let original = document.render_page(0, 1.).unwrap();
+        let mut image = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 0]));
+        image.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        image.put_pixel(0, 1, image::Rgba([255, 0, 0, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        document
+            .apply_annotations(&[folio_core::Annotation::Image {
+                page: 0,
+                rect: folio_core::PdfRect::new(200., 200., 100., 100.),
+                bytes: png.into_inner(),
+            }])
+            .unwrap();
+        super::super::toolbar::with_temporary_pdf(|path| {
+            document.save(path).map_err(|e| e.to_string())?;
+            let reopened = folio_core::PdfDocument::open(path).map_err(|e| e.to_string())?;
+            let rendered = reopened.render_page(0, 1.).map_err(|e| e.to_string())?;
+            let offset = |x: usize, y: usize| (y * rendered.width as usize + x) * 4;
+            let red_y = (0..rendered.height as usize)
+                .find(|&y| {
+                    let i = offset(215, y);
+                    rendered.rgba[i] > 220 && rendered.rgba[i + 1] < 40 && rendered.rgba[i + 2] < 40
+                })
+                .ok_or("Opaque part of saved image is not visible")?;
+            let transparent = offset(285, red_y);
+            if rendered.rgba[transparent..transparent + 4]
+                != original.rgba[transparent..transparent + 4]
+            {
+                return Err("Transparent image pixels changed the underlying page".into());
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
 }

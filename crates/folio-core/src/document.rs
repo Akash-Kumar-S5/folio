@@ -5,7 +5,14 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use objc2::{AnyThread, rc::Retained};
 #[cfg(target_os = "macos")]
-use objc2_app_kit::{NSBezierPath, NSBitmapImageRep, NSColor, NSFont};
+use objc2_app_kit::{NSBezierPath, NSColor, NSFont};
+#[cfg(target_os = "macos")]
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+#[cfg(target_os = "macos")]
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGBitmapContextGetData, CGColorSpace, CGContext, CGImageAlphaInfo,
+    CGImageByteOrderInfo,
+};
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSData, NSPoint, NSRect, NSSize, NSString, NSURL};
 #[cfg(target_os = "macos")]
@@ -32,20 +39,69 @@ fn native_error() -> FolioError {
 #[cfg(target_os = "macos")]
 fn top_left_rect(page: &PDFPage, rect: PdfRect) -> NSRect {
     let b = unsafe { page.boundsForBox(PDFDisplayBox::MediaBox) };
-    NSRect::new(
-        NSPoint::new(
-            (rect.x as f64) + b.origin.x,
-            b.origin.y + b.size.height - rect.y as f64 - rect.h as f64,
+    let x = rect.x as f64;
+    let y = rect.y as f64;
+    let w = rect.w as f64;
+    let h = rect.h as f64;
+    let (origin, size) = match (unsafe { page.rotation() } as i32).rem_euclid(360) {
+        90 => (
+            NSPoint::new(b.origin.x + y, b.origin.y + x),
+            NSSize::new(h, w),
         ),
-        NSSize::new(rect.w as f64, rect.h as f64),
-    )
+        180 => (
+            NSPoint::new(b.origin.x + b.size.width - x - w, b.origin.y + y),
+            NSSize::new(w, h),
+        ),
+        270 => (
+            NSPoint::new(
+                b.origin.x + b.size.width - y - h,
+                b.origin.y + b.size.height - x - w,
+            ),
+            NSSize::new(h, w),
+        ),
+        _ => (
+            NSPoint::new(b.origin.x + x, b.origin.y + b.size.height - y - h),
+            NSSize::new(w, h),
+        ),
+    };
+    NSRect::new(origin, size)
+}
+
+#[cfg(target_os = "macos")]
+fn displayed_to_pdf_point(page: &PDFPage, x: f32, y: f32) -> NSPoint {
+    let b = unsafe { page.boundsForBox(PDFDisplayBox::MediaBox) };
+    let (x, y) = (x as f64, y as f64);
+    match (unsafe { page.rotation() } as i32).rem_euclid(360) {
+        90 => NSPoint::new(b.origin.x + y, b.origin.y + x),
+        180 => NSPoint::new(b.origin.x + b.size.width - x, b.origin.y + y),
+        270 => NSPoint::new(
+            b.origin.x + b.size.width - y,
+            b.origin.y + b.size.height - x,
+        ),
+        _ => NSPoint::new(b.origin.x + x, b.origin.y + b.size.height - y),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn pdf_rect_to_display(page: &PDFPage, rect: NSRect) -> PdfRect {
+    let b = unsafe { page.boundsForBox(PDFDisplayBox::MediaBox) };
+    let u = rect.origin.x - b.origin.x;
+    let v = rect.origin.y - b.origin.y;
+    let w = rect.size.width;
+    let h = rect.size.height;
+    let (x, y, width, height) = match (unsafe { page.rotation() } as i32).rem_euclid(360) {
+        90 => (v, u, h, w),
+        180 => (b.size.width - u - w, v, w, h),
+        270 => (b.size.height - v - h, b.size.width - u - w, h, w),
+        _ => (u, b.size.height - v - h, w, h),
+    };
+    PdfRect::new(x as f32, y as f32, width as f32, height as f32)
 }
 
 #[cfg(target_os = "macos")]
 fn add_raster_images(
     pdf: &mut lopdf::Document,
     images: &[(usize, PdfRect, Vec<u8>)],
-    sizes: &[PageSize],
 ) -> Result<()> {
     use lopdf::{Dictionary, Object, Stream, dictionary};
     for (image_index, (page_index, rect, bytes)) in images.iter().enumerate() {
@@ -56,15 +112,37 @@ fn add_raster_images(
             .ok_or(FolioError::PageOutOfRange(*page_index))?;
         let decoded = image::load_from_memory(bytes)
             .map_err(|e| FolioError::Other(format!("invalid annotation image: {e}")))?
-            .to_rgb8();
+            .into_rgba8();
         let (width, height) = decoded.dimensions();
-        let mut stream = Stream::new(
-            dictionary! {
-                "Type"=>"XObject", "Subtype"=>"Image", "Width"=>width as i64, "Height"=>height as i64,
-                "ColorSpace"=>"DeviceRGB", "BitsPerComponent"=>8
-            },
-            decoded.into_raw(),
-        );
+        let has_alpha = decoded.pixels().any(|pixel| pixel[3] != 255);
+        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+        let mut alpha = Vec::with_capacity((width * height) as usize);
+        for pixel in decoded.pixels() {
+            rgb.extend_from_slice(&pixel.0[..3]);
+            alpha.push(pixel[3]);
+        }
+        let mask_id = if has_alpha {
+            let mut mask = Stream::new(
+                dictionary! {
+                    "Type"=>"XObject", "Subtype"=>"Image", "Width"=>width as i64, "Height"=>height as i64,
+                    "ColorSpace"=>"DeviceGray", "BitsPerComponent"=>8
+                },
+                alpha,
+            );
+            mask.compress()
+                .map_err(|e| FolioError::Other(e.to_string()))?;
+            Some(pdf.add_object(mask))
+        } else {
+            None
+        };
+        let mut image_dict = dictionary! {
+            "Type"=>"XObject", "Subtype"=>"Image", "Width"=>width as i64, "Height"=>height as i64,
+            "ColorSpace"=>"DeviceRGB", "BitsPerComponent"=>8
+        };
+        if let Some(mask_id) = mask_id {
+            image_dict.set("SMask", Object::Reference(mask_id));
+        }
+        let mut stream = Stream::new(image_dict, rgb);
         stream
             .compress()
             .map_err(|e| FolioError::Other(e.to_string()))?;
@@ -105,19 +183,100 @@ fn add_raster_images(
             .and_then(Object::as_dict_mut)
             .map_err(|e| FolioError::Other(e.to_string()))?
             .set("Resources", Object::Dictionary(resources));
-        let page_height = sizes
-            .get(*page_index)
-            .ok_or(FolioError::PageOutOfRange(*page_index))?
-            .height;
-        let y = page_height - rect.y - rect.h;
-        let content = format!(
-            "q\n{} 0 0 {} {} {} cm\n/{resource_name} Do\nQ\n",
-            rect.w, rect.h, rect.x, y
-        );
+        let (box_x, box_y, box_w, box_h, rotation) = pdf_page_geometry(pdf, page_id)?;
+        let (a, b, c, d, e, f) = match rotation {
+            90 => (
+                0.,
+                rect.w,
+                -rect.h,
+                0.,
+                box_x + rect.y as f64 + rect.h as f64,
+                box_y + rect.x as f64,
+            ),
+            180 => (
+                -rect.w,
+                0.,
+                0.,
+                -rect.h,
+                box_x + box_w - rect.x as f64,
+                box_y + rect.y as f64 + rect.h as f64,
+            ),
+            270 => (
+                0.,
+                -rect.w,
+                rect.h,
+                0.,
+                box_x + box_w - rect.y as f64 - rect.h as f64,
+                box_y + box_h - rect.x as f64,
+            ),
+            _ => (
+                rect.w,
+                0.,
+                0.,
+                rect.h,
+                box_x + rect.x as f64,
+                box_y + box_h - rect.y as f64 - rect.h as f64,
+            ),
+        };
+        let content = format!("q\n{a} {b} {c} {d} {e} {f} cm\n/{resource_name} Do\nQ\n");
         pdf.add_page_contents(page_id, content.into_bytes())
             .map_err(|e| FolioError::Other(e.to_string()))?;
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn pdf_page_geometry(
+    pdf: &lopdf::Document,
+    page_id: lopdf::ObjectId,
+) -> Result<(f64, f64, f64, f64, i32)> {
+    let mut current = page_id;
+    let mut media = None;
+    let mut rotation = None;
+    for _ in 0..32 {
+        let dict = pdf
+            .get_object(current)
+            .and_then(lopdf::Object::as_dict)
+            .map_err(|e| FolioError::Other(e.to_string()))?;
+        if media.is_none() {
+            if let Ok(value) = dict.get(b"MediaBox") {
+                let value = match value {
+                    lopdf::Object::Reference(id) => pdf.get_object(*id).ok(),
+                    value => Some(value),
+                };
+                if let Some(Ok(values)) = value.map(lopdf::Object::as_array) {
+                    if values.len() >= 4 {
+                        let number = |index: usize| {
+                            values[index]
+                                .as_float()
+                                .or_else(|_| values[index].as_i64().map(|v| v as f32))
+                                .unwrap_or(0.) as f64
+                        };
+                        media = Some((
+                            number(0),
+                            number(1),
+                            number(2) - number(0),
+                            number(3) - number(1),
+                        ));
+                    }
+                }
+            }
+        }
+        if rotation.is_none() {
+            rotation = dict
+                .get(b"Rotate")
+                .ok()
+                .and_then(|r| r.as_i64().ok())
+                .map(|r| (r as i32).rem_euclid(360));
+        }
+        if let Ok(parent) = dict.get(b"Parent").and_then(lopdf::Object::as_reference) {
+            current = parent;
+        } else {
+            break;
+        }
+    }
+    let (x, y, w, h) = media.unwrap_or((0., 0., 612., 792.));
+    Ok((x, y, w, h, rotation.unwrap_or(0)))
 }
 
 impl PdfDocument {
@@ -185,9 +344,18 @@ impl PdfDocument {
             let p = unsafe { self.native.pageAtIndex(page as _) }
                 .ok_or(FolioError::PageOutOfRange(page))?;
             let r = unsafe { p.boundsForBox(PDFDisplayBox::MediaBox) };
+            let rotated = (unsafe { p.rotation() } as i32).rem_euclid(180) == 90;
             Ok(PageSize {
-                width: r.size.width as f32,
-                height: r.size.height as f32,
+                width: if rotated {
+                    r.size.height as f32
+                } else {
+                    r.size.width as f32
+                },
+                height: if rotated {
+                    r.size.width as f32
+                } else {
+                    r.size.height as f32
+                },
             })
         }
         #[cfg(not(target_os = "macos"))]
@@ -216,37 +384,61 @@ impl PdfDocument {
             let size = self.page_size(page)?;
             let width = ((size.width * scale).ceil() as u32).max(1);
             let height = ((size.height * scale).ceil() as u32).max(1);
-            let img = unsafe {
-                p.thumbnailOfSize_forBox(
-                    NSSize::new(width as f64, height as f64),
-                    PDFDisplayBox::MediaBox,
+            let row_bytes = (width as usize).checked_mul(4).ok_or_else(native_error)?;
+            let byte_len = row_bytes
+                .checked_mul(height as usize)
+                .ok_or_else(native_error)?;
+            let color_space = CGColorSpace::new_device_rgb().ok_or_else(native_error)?;
+            let bitmap_info =
+                CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
+            let context = unsafe {
+                CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    width as usize,
+                    height as usize,
+                    8,
+                    row_bytes,
+                    Some(&color_space),
+                    bitmap_info,
                 )
-            };
-            let tiff = unsafe { img.TIFFRepresentation() }.ok_or_else(native_error)?;
-            let rep =
-                unsafe { NSBitmapImageRep::imageRepWithData(&tiff) }.ok_or_else(native_error)?;
-            let rw = unsafe { rep.pixelsWide() as u32 };
-            let rh = unsafe { rep.pixelsHigh() as u32 };
-            let row = unsafe { rep.bytesPerRow() as usize };
-            let ptr = unsafe { rep.bitmapData() };
-            let mut rgba = vec![255; (rw * rh * 4) as usize];
-            // AppKit bitmap reps are commonly premultiplied RGBA; normalize through NSColor per pixel
-            // to cover the color-space and byte-order variants returned by TIFF decoding.
-            for y in 0..rh {
-                for x in 0..rw {
-                    let c = unsafe { rep.colorAtX_y(x as _, (rh - 1 - y) as _) }
-                        .ok_or_else(native_error)?;
-                    let i = ((y * rw + x) * 4) as usize;
-                    rgba[i] = (unsafe { c.redComponent() }.clamp(0.0, 1.0) * 255.0) as u8;
-                    rgba[i + 1] = (unsafe { c.greenComponent() }.clamp(0.0, 1.0) * 255.0) as u8;
-                    rgba[i + 2] = (unsafe { c.blueComponent() }.clamp(0.0, 1.0) * 255.0) as u8;
-                    rgba[i + 3] = (unsafe { c.alphaComponent() }.clamp(0.0, 1.0) * 255.0) as u8;
+            }
+            .ok_or_else(native_error)?;
+            CGContext::set_rgb_fill_color(Some(&context), 1., 1., 1., 1.);
+            CGContext::fill_rect(
+                Some(&context),
+                CGRect::new(
+                    CGPoint::new(0., 0.),
+                    CGSize::new(width as f64, height as f64),
+                ),
+            );
+            // PDFKit page drawing uses PDF's bottom-left coordinates; flip the bitmap CTM once
+            // so the returned RGBA buffer has a top-left origin like the model contract.
+            CGContext::translate_ctm(Some(&context), 0., height as f64);
+            CGContext::scale_ctm(Some(&context), scale as f64, -(scale as f64));
+            unsafe { p.drawWithBox_toContext(PDFDisplayBox::MediaBox, &context) };
+            let data = CGBitmapContextGetData(Some(&context));
+            if data.is_null() {
+                return Err(native_error());
+            }
+            // One contiguous copy replaces the previous TIFF encode/decode and per-pixel ObjC calls.
+            let mut rgba =
+                unsafe { std::slice::from_raw_parts(data.cast::<u8>(), byte_len) }.to_vec();
+            // CoreGraphics stores premultiplied RGBA. Convert in place to the straight RGBA API form.
+            for px in rgba.chunks_exact_mut(4) {
+                let alpha = px[3] as u16;
+                if alpha == 0 {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                } else if alpha < 255 {
+                    for channel in &mut px[..3] {
+                        *channel = ((*channel as u16 * 255 + alpha / 2) / alpha).min(255) as u8;
+                    }
                 }
             }
-            let _ = (row, ptr);
             Ok(RenderedPage {
-                width: rw,
-                height: rh,
+                width,
+                height,
                 rgba,
             })
         }
@@ -274,7 +466,6 @@ impl PdfDocument {
                 return Ok(vec![]);
             };
             let lines = unsafe { selection.selectionsByLine() };
-            let sz = self.page_size(page)?;
             let mut out = Vec::new();
             for line in lines.iter() {
                 let txt = unsafe { line.string() }
@@ -286,12 +477,7 @@ impl PdfDocument {
                     continue;
                 }
                 let b = unsafe { line.boundsForPage(&p) };
-                let rect = PdfRect::new(
-                    b.origin.x as f32,
-                    (sz.height as f64 - b.origin.y - b.size.height) as f32,
-                    b.size.width as f32,
-                    b.size.height as f32,
-                );
+                let rect = pdf_rect_to_display(&p, b);
                 out.push(TextRun {
                     page,
                     rect,
@@ -445,7 +631,6 @@ impl PdfDocument {
             for page_index in 0..self.page_count() {
                 let page = unsafe { self.native.pageAtIndex(page_index as _) }
                     .ok_or(FolioError::PageOutOfRange(page_index))?;
-                let size = self.page_size(page_index)?;
                 for annotation in unsafe { page.annotations() }.iter() {
                     let Some(name) = (unsafe { annotation.fieldName() }) else {
                         continue;
@@ -454,12 +639,7 @@ impl PdfDocument {
                     let control = unsafe { annotation.widgetControlType() };
                     fields.push(FormFieldInfo {
                         page: page_index,
-                        rect: PdfRect::new(
-                            bounds.origin.x as f32,
-                            (size.height as f64 - bounds.origin.y - bounds.size.height) as f32,
-                            bounds.size.width as f32,
-                            bounds.size.height as f32,
-                        ),
+                        rect: pdf_rect_to_display(&page, bounds),
                         name: name.to_string(),
                         kind: if control == PDFWidgetControlType::CheckBoxControl {
                             FieldKind::Checkbox
@@ -592,7 +772,6 @@ impl PdfDocument {
                             None,
                         )
                     };
-                    let page_box = unsafe { p.boundsForBox(PDFDisplayBox::MediaBox) };
                     let nscolor = NSColor::colorWithRed_green_blue_alpha(
                         color.r as f64 / 255.,
                         color.g as f64 / 255.,
@@ -600,14 +779,8 @@ impl PdfDocument {
                         color.a as f64 / 255.,
                     );
                     unsafe {
-                        ann.setStartPoint(NSPoint::new(
-                            page_box.origin.x + from.0 as f64,
-                            page_box.origin.y + page_box.size.height - from.1 as f64,
-                        ));
-                        ann.setEndPoint(NSPoint::new(
-                            page_box.origin.x + to.0 as f64,
-                            page_box.origin.y + page_box.size.height - to.1 as f64,
-                        ));
+                        ann.setStartPoint(displayed_to_pdf_point(&p, from.0, from.1));
+                        ann.setEndPoint(displayed_to_pdf_point(&p, to.0, to.1));
                         ann.setColor(&nscolor);
                         let border = PDFBorder::init(PDFBorder::alloc());
                         border.setLineWidth(*width as f64);
@@ -647,7 +820,6 @@ impl PdfDocument {
                             None,
                         )
                     };
-                    let page_box = unsafe { p.boundsForBox(PDFDisplayBox::MediaBox) };
                     let nscolor = NSColor::colorWithRed_green_blue_alpha(
                         color.r as f64 / 255.,
                         color.g as f64 / 255.,
@@ -663,15 +835,9 @@ impl PdfDocument {
                             let path = NSBezierPath::init(NSBezierPath::alloc());
                             path.setLineWidth(*width as f64);
                             if let Some(first) = stroke.first() {
-                                path.moveToPoint(NSPoint::new(
-                                    page_box.origin.x + first.0 as f64,
-                                    page_box.origin.y + page_box.size.height - first.1 as f64,
-                                ));
+                                path.moveToPoint(displayed_to_pdf_point(&p, first.0, first.1));
                                 for point in &stroke[1..] {
-                                    path.lineToPoint(NSPoint::new(
-                                        page_box.origin.x + point.0 as f64,
-                                        page_box.origin.y + page_box.size.height - point.1 as f64,
-                                    ));
+                                    path.lineToPoint(displayed_to_pdf_point(&p, point.0, point.1));
                                 }
                                 ann.addBezierPath(Some(&path));
                             }
@@ -803,13 +969,10 @@ impl PdfDocument {
                 };
             }
             if !raster_images.is_empty() {
-                let sizes = (0..self.page_count())
-                    .map(|index| self.page_size(index))
-                    .collect::<Result<Vec<_>>>()?;
                 let data = unsafe { self.native.dataRepresentation() }.ok_or_else(native_error)?;
                 let mut pdf = lopdf::Document::load_mem(&data.to_vec())
                     .map_err(|e| FolioError::Other(e.to_string()))?;
-                add_raster_images(&mut pdf, &raster_images, &sizes)?;
+                add_raster_images(&mut pdf, &raster_images)?;
                 let mut bytes = Vec::new();
                 pdf.save_to(&mut bytes)
                     .map_err(|e| FolioError::Other(e.to_string()))?;

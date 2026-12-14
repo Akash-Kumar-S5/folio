@@ -43,7 +43,8 @@ fn annotations_save_and_reopen() {
     let out = scratch("annotations").join("edited.pdf");
     let mut d = PdfDocument::open(&fixture()).unwrap();
     let mut image_bytes = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::new_rgba8(2, 2)
+    let image = image::RgbaImage::from_pixel(100, 100, image::Rgba([255, 0, 0, 128]));
+    image::DynamicImage::ImageRgba8(image)
         .write_to(&mut image_bytes, image::ImageFormat::Png)
         .unwrap();
     let annotations = [
@@ -103,7 +104,7 @@ fn annotations_save_and_reopen() {
         },
         Annotation::Image {
             page: 0,
-            rect: PdfRect::new(200., 320., 36., 36.),
+            rect: PdfRect::new(200., 320., 100., 100.),
             bytes: image_bytes.into_inner(),
         },
     ];
@@ -134,6 +135,22 @@ fn annotations_save_and_reopen() {
         "updated"
     );
     assert!(reopened.render_page(0, 0.25).is_ok());
+    let rendered = PdfDocument::open(&out)
+        .unwrap()
+        .render_page(0, 1.0)
+        .unwrap();
+    let center = ((422 * rendered.width as usize) + 250) * 4;
+    assert!(rendered.rgba[center] > 245);
+    assert!(
+        (100..=160).contains(&rendered.rgba[center + 1]),
+        "pixel: {:?}",
+        &rendered.rgba[center..center + 4]
+    );
+    assert!(
+        (100..=160).contains(&rendered.rgba[center + 2]),
+        "pixel: {:?}",
+        &rendered.rgba[center..center + 4]
+    );
 }
 
 #[test]

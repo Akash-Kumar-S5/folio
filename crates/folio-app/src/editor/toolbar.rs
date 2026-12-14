@@ -365,7 +365,7 @@ impl EditorView {
             .any(|a| matches!(a, Annotation::Image { .. }))
         {
             self.error = Some(
-                "Images cannot yet be saved by the PDF engine. Your edits are still open.".into(),
+                "Images cannot be saved safely while PDF render coordinates are inconsistent. Your edits are still open.".into(),
             );
             cx.notify();
             return;
