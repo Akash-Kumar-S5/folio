@@ -42,6 +42,7 @@ impl EditorView {
             thumbnails.push(
                 div()
                     .id(("thumb", page))
+                    .debug_selector(move || format!("editor-thumbnail-{page}"))
                     .flex_shrink_0()
                     .flex()
                     .flex_col()

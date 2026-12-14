@@ -44,8 +44,7 @@ pub(super) fn append_encoding_differences(
     let mut entries = custom_codes.iter().collect::<Vec<_>>();
     entries.sort_by_key(|(character, _)| **character);
     for (character, code) in entries {
-        let glyph_name = glyph_name_for_character(*character)
-            .ok_or_else(|| FolioError::Other(format!("no PDF glyph name for {character:?}")))?;
+        let glyph_name = glyph_name(&character.to_string());
         differences.push(Object::Integer(i64::from(*code)));
         differences.push(Object::Name(glyph_name.as_bytes().to_vec()));
     }
@@ -117,9 +116,7 @@ pub(super) fn simple_font_code_for_pdf(
     if let Some(code) = encoding_codes(pdf, font).get(&character) {
         return Ok(*code);
     }
-    let glyph_name = glyph_name_for_character(character).ok_or_else(|| {
-        FolioError::Other(format!("unsupported simple-font character {character:?}"))
-    })?;
+    let glyph_name = glyph_name(&character.to_string());
     let differences = font
         .get(b"Encoding")
         .ok()
@@ -210,4 +207,132 @@ pub(super) fn encode_simple_font_text(
     text.chars()
         .map(|character| simple_font_code_for_pdf(&pdf, page_id, resource, character))
         .collect()
+}
+
+/// A PDF glyph name for `text` (one character, or a ligature's characters)
+/// following the Adobe Glyph List conventions: common names for ASCII and
+/// the standard ligatures, `uniXXXX` (concatenated for ligatures) otherwise.
+pub(super) fn glyph_name(text: &str) -> String {
+    const ASCII: [&str; 95] = [
+        "space",
+        "exclam",
+        "quotedbl",
+        "numbersign",
+        "dollar",
+        "percent",
+        "ampersand",
+        "quotesingle",
+        "parenleft",
+        "parenright",
+        "asterisk",
+        "plus",
+        "comma",
+        "hyphen",
+        "period",
+        "slash",
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "colon",
+        "semicolon",
+        "less",
+        "equal",
+        "greater",
+        "question",
+        "at",
+        "A",
+        "B",
+        "C",
+        "D",
+        "E",
+        "F",
+        "G",
+        "H",
+        "I",
+        "J",
+        "K",
+        "L",
+        "M",
+        "N",
+        "O",
+        "P",
+        "Q",
+        "R",
+        "S",
+        "T",
+        "U",
+        "V",
+        "W",
+        "X",
+        "Y",
+        "Z",
+        "bracketleft",
+        "backslash",
+        "bracketright",
+        "asciicircum",
+        "underscore",
+        "grave",
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "f",
+        "g",
+        "h",
+        "i",
+        "j",
+        "k",
+        "l",
+        "m",
+        "n",
+        "o",
+        "p",
+        "q",
+        "r",
+        "s",
+        "t",
+        "u",
+        "v",
+        "w",
+        "x",
+        "y",
+        "z",
+        "braceleft",
+        "bar",
+        "braceright",
+        "asciitilde",
+    ];
+    match text {
+        "ff" | "\u{FB00}" => return "ff".into(),
+        "fi" | "\u{FB01}" => return "fi".into(),
+        "fl" | "\u{FB02}" => return "fl".into(),
+        "ffi" | "\u{FB03}" => return "ffi".into(),
+        "ffl" | "\u{FB04}" => return "ffl".into(),
+        _ => {}
+    }
+    let mut chars = text.chars();
+    if let (Some(character), None) = (chars.next(), chars.clone().next()) {
+        if (' '..='~').contains(&character) {
+            return ASCII[(character as u32 - 0x20) as usize].into();
+        }
+        if let Some(name) = glyph_name_for_character(character) {
+            return name.into();
+        }
+        if (character as u32) > 0xFFFF {
+            return format!("u{:05X}", character as u32);
+        }
+    }
+    let mut name = String::from("uni");
+    for unit in text.encode_utf16() {
+        name.push_str(&format!("{unit:04X}"));
+    }
+    name
 }

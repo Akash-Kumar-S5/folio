@@ -876,3 +876,41 @@ fn read_only_reason_explains_type3_and_form_spans() {
     stale.first_op_index += 99_999;
     assert!(doc.span_read_only_reason(&stale).is_err());
 }
+
+#[test]
+fn page_rotation_reports_effective_rotate_including_inheritance() {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let content = doc.add_object(Stream::new(dictionary! {}, b"".to_vec()));
+    let mut kids = Vec::new();
+    for rotate in [None, Some(0), Some(-90), Some(450)] {
+        let mut page = dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content,
+        };
+        if let Some(rotate) = rotate {
+            page.set("Rotate", Object::Integer(rotate));
+        }
+        kids.push(Object::Reference(doc.add_object(page)));
+    }
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => kids,
+            "Count" => 4,
+            "Rotate" => 180,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        }),
+    );
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let pdf = folio_core::PdfDocument::open_bytes(&bytes).unwrap();
+    let rotations: Vec<u16> = (0..4).map(|p| pdf.page_rotation(p).unwrap()).collect();
+    assert_eq!(rotations, vec![180, 0, 270, 90]);
+    assert!(pdf.page_rotation(4).is_err());
+}

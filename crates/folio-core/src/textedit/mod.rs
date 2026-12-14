@@ -284,6 +284,23 @@ impl PdfDocument {
         Ok(spans)
     }
 
+    /// Effective page rotation in degrees (0, 90, 180 or 270): the nearest
+    /// /Rotate on the page or its ancestors, normalised to a multiple of 90.
+    pub fn page_rotation(&self, page: usize) -> Result<u16> {
+        if page >= self.page_count() {
+            return Err(FolioError::PageOutOfRange(page));
+        }
+        let parsed = self.textedit_cache.parsed(self.textedit_source_ref())?;
+        let pdf = parsed.as_lopdf();
+        let page_id = *pdf
+            .get_pages()
+            .values()
+            .nth(page)
+            .ok_or(FolioError::PageOutOfRange(page))?;
+        let (_, _, rotation) = page_geometry(pdf, page_id)?;
+        Ok(((rotation / 90) * 90) as u16)
+    }
+
     /// Return the smallest text span under a displayed top-left point.
     /// Why `id` cannot be edited, as a sentence the UI can show (Type3 font,
     /// Form XObject, no visible text), or `None` when it is editable. Cheap:
@@ -447,15 +464,17 @@ impl PdfDocument {
                     .iter()
                     .all(|character| harumi::font_covers_char(&full_font, *character))
             {
-                bytes = expand_simple_true_type_font(
+                if let Some(expanded) = expand_simple_true_type_font(
                     &bytes,
                     id.page,
                     &span.font.resource,
                     &full_font,
                     &span.text,
                     new_text,
-                )?;
-                simple_font_expanded = true;
+                )? {
+                    bytes = expanded;
+                    simple_font_expanded = true;
+                }
             }
         }
         if simple_font_expanded {
@@ -483,105 +502,161 @@ impl PdfDocument {
                 false,
             ));
         }
-        let mut doc = harumi::Document::from_bytes(&bytes)
-            .map_err(|error| FolioError::Other(format!("could not edit PDF text: {error}")))?;
-        let page_number = u32::try_from(id.page + 1)
-            .map_err(|_| FolioError::Other("page index is too large".into()))?;
-        let outcome = if !missing_outlines.is_empty() {
-            self.replace_missing_glyphs(
-                &bytes,
-                &mut doc,
-                page_number,
-                &span,
-                new_text,
-                missing_outlines,
-            )?
-        } else {
-            match doc
-                .page(page_number)
-                .and_then(|mut page| page.replace_text_preserve_font(&span.text, new_text))
+        match self.harumi_stage(
+            id,
+            &span,
+            &bytes,
+            parsed.as_lopdf(),
+            new_text,
+            layout,
+            &missing_outlines,
+        ) {
+            // harumi finds spans by text: when the same text is drawn
+            // elsewhere, first redraw this span as text unique on the page.
+            Err(FolioError::Other(message))
+                if message.contains("ambiguous") || message.contains("replaced uniquely") =>
             {
-                Ok(1) => EditOutcome {
-                    font_preserved: true,
-                    resubset: false,
-                    substituted_chars: Vec::new(),
-                    substitute_font: None,
-                },
-                Ok(0) => {
-                    return Err(FolioError::Other(
-                        "the selected text could not be matched in its content stream".into(),
-                    ));
-                }
-                Ok(replaced) => {
-                    return Err(FolioError::Other(format!(
-                        "the selected text is ambiguous ({replaced} identical occurrences)"
-                    )));
-                }
-                Err(harumi::Error::FontCharNotMapped { .. }) => {
-                    let missing =
-                        missing_characters_in_subset(&bytes, page_number, &span, new_text)?;
-                    self.replace_missing_glyphs(
-                        &bytes,
-                        &mut doc,
-                        page_number,
-                        &span,
-                        new_text,
-                        missing,
-                    )?
-                }
-                Err(error) => {
-                    return Err(FolioError::Other(format!(
-                        "could not preserve the original font: {error}"
-                    )));
-                }
-            }
-        };
-        let edited = doc
-            .save_to_bytes()
-            .map_err(|error| FolioError::Other(format!("could not save edited text: {error}")))?;
-        let measured_replacement_width = doc
-            .extract_text_runs(page_number)
-            .ok()
-            .map(|runs| {
-                runs.iter()
-                    .filter(|run| run.text.trim_end() == new_text.trim())
-                    .map(|run| run.width)
-                    .sum::<f32>()
-            })
-            .unwrap_or(0.0);
-        let edited = if outcome.font_preserved && !outcome.resubset {
-            rewrite_span_in_place(
-                &bytes,
-                Replacement::Harumi {
-                    bytes: &edited,
+                let (unique_bytes, unique_span) = make_span_unique(&bytes, id.page, &span)?
+                    .ok_or_else(|| FolioError::Other(message.clone()))?;
+                let unique_doc = lopdf::Document::load_mem(&unique_bytes)
+                    .map_err(|error| FolioError::Other(format!("could not reopen PDF: {error}")))?;
+                self.harumi_stage(
+                    id,
+                    &unique_span,
+                    &unique_bytes,
+                    &unique_doc,
                     new_text,
-                    measured_width: measured_replacement_width,
-                },
-                id.page,
-                &span,
-                new_text,
-                layout,
-            )?
-        } else if outcome.resubset {
-            // harumi changed the font; make sure the span itself now draws
-            // the new text (its text search misses per-glyph runs).
-            let edited = rewrite_relocated_span(
-                parsed.as_lopdf(),
-                &edited,
-                id.page,
-                &span,
-                new_text,
-                layout,
-            )?
-            .unwrap_or(edited);
-            restore_resubset_unicode(parsed.as_lopdf(), &edited, &span)?
-        } else {
-            edited
-        };
-        let edited = repair_stream_lengths(&edited, id.page)?;
-        // std14.rs (P3): keep ASCII hyphens as 0x2D in WinAnsi simple fonts.
-        let edited = std14::fix_winansi_hyphens(&edited, &span, new_text)?;
-        Ok((edited, outcome, false))
+                    layout,
+                    &missing_outlines,
+                )
+            }
+            result => result,
+        }
+    }
+
+    /// The harumi-based edit: re-subset or substitute a font, then make sure
+    /// exactly the span draws `new_text`. `original` is the document `bytes`
+    /// was parsed into (before harumi's changes).
+    #[allow(clippy::too_many_arguments)]
+    fn harumi_stage(
+        &self,
+        id: &SpanId,
+        span: &TextSpan,
+        bytes: &[u8],
+        original: &lopdf::Document,
+        new_text: &str,
+        layout: RewriteLayout,
+        missing_outlines: &[char],
+    ) -> Result<(Vec<u8>, EditOutcome, bool)> {
+        // First try re-subsetting the original font; if harumi cannot add
+        // the glyphs (e.g. per-glyph runs it cannot find), substitute.
+        let mut allow_resubset = true;
+        loop {
+            let mut doc = harumi::Document::from_bytes(bytes)
+                .map_err(|error| FolioError::Other(format!("could not edit PDF text: {error}")))?;
+            let page_number = u32::try_from(id.page + 1)
+                .map_err(|_| FolioError::Other("page index is too large".into()))?;
+            let outcome = if !missing_outlines.is_empty() {
+                self.replace_missing_glyphs(
+                    bytes,
+                    &mut doc,
+                    page_number,
+                    span,
+                    new_text,
+                    missing_outlines.to_vec(),
+                    allow_resubset,
+                )?
+            } else {
+                match doc
+                    .page(page_number)
+                    .and_then(|mut page| page.replace_text_preserve_font(&span.text, new_text))
+                {
+                    Ok(1) => EditOutcome {
+                        font_preserved: true,
+                        resubset: false,
+                        substituted_chars: Vec::new(),
+                        substitute_font: None,
+                    },
+                    Ok(0) => {
+                        return Err(FolioError::Other(
+                            "the selected text could not be matched in its content stream".into(),
+                        ));
+                    }
+                    Ok(replaced) => {
+                        return Err(FolioError::Other(format!(
+                            "the selected text is ambiguous ({replaced} identical occurrences)"
+                        )));
+                    }
+                    Err(harumi::Error::FontCharNotMapped { .. }) => {
+                        let missing =
+                            missing_characters_in_subset(bytes, page_number, span, new_text)?;
+                        self.replace_missing_glyphs(
+                            bytes,
+                            &mut doc,
+                            page_number,
+                            span,
+                            new_text,
+                            missing,
+                            allow_resubset,
+                        )?
+                    }
+                    Err(error) => {
+                        return Err(FolioError::Other(format!(
+                            "could not preserve the original font: {error}"
+                        )));
+                    }
+                }
+            };
+            let edited = doc.save_to_bytes().map_err(|error| {
+                FolioError::Other(format!("could not save edited text: {error}"))
+            })?;
+            let measured_replacement_width = doc
+                .extract_text_runs(page_number)
+                .ok()
+                .map(|runs| {
+                    runs.iter()
+                        .filter(|run| run.text.trim_end() == new_text.trim())
+                        .map(|run| run.width)
+                        .sum::<f32>()
+                })
+                .unwrap_or(0.0);
+            let edited = if outcome.font_preserved && !outcome.resubset {
+                rewrite_span_in_place(
+                    bytes,
+                    Replacement::Harumi {
+                        bytes: &edited,
+                        new_text,
+                        measured_width: measured_replacement_width,
+                    },
+                    id.page,
+                    span,
+                    new_text,
+                    layout,
+                )?
+            } else if outcome.resubset {
+                // harumi changed the font; make sure the span itself now draws
+                // the new text (its text search misses per-glyph runs).
+                let relocated = match rewrite_relocated_span(
+                    original, &edited, id.page, span, new_text, layout,
+                ) {
+                    Ok(relocated) => relocated,
+                    // harumi reported success but the font still lacks glyphs.
+                    Err(_) if allow_resubset => {
+                        allow_resubset = false;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                let edited = relocated.unwrap_or(edited);
+                restore_resubset_unicode(original, &edited, span)?
+            } else {
+                edited
+            };
+            let edited = repair_stream_lengths(&edited, id.page)?;
+            // std14.rs (P3): keep ASCII hyphens as 0x2D in WinAnsi simple fonts.
+            let edited = std14::fix_winansi_hyphens(&edited, span, new_text)?;
+            return Ok((edited, outcome, false));
+        }
     }
 
     fn replace_missing_glyphs(
@@ -592,6 +667,7 @@ impl PdfDocument {
         span: &TextSpan,
         new_text: &str,
         missing: Vec<char>,
+        allow_resubset: bool,
     ) -> Result<EditOutcome> {
         let exact_font = installed_font(&span.font, true);
         let original_face_available = exact_font.is_some();
@@ -603,7 +679,12 @@ impl PdfDocument {
                     span.font.base_font
                 ))
             })?;
-        if original_face_available && span.font.kind == FontKind::Type0Cid && span.font.subset {
+        if allow_resubset
+            && original_face_available
+            && is_glyf_font(&font_bytes)
+            && span.font.kind == FontKind::Type0Cid
+            && span.font.subset
+        {
             // A glyph mapped to a control character (Chrome's space = U+000A)
             // leaves harumi without a space to draw; give it a copy where those
             // glyphs read as spaces. restore_resubset_unicode puts the original
@@ -657,6 +738,19 @@ impl PdfDocument {
             }
         }
 
+        // harumi embeds only glyf-based TrueType faces: for a CFF face (e.g.
+        // Hiragino, PingFang) pick an installed TrueType face that covers the
+        // new text.
+        let (font_name, font_bytes) = if is_glyf_font(&font_bytes) {
+            (font_name, font_bytes)
+        } else {
+            truetype_substitute(&span.font, new_text).ok_or_else(|| {
+                FolioError::Other(format!(
+                    "no installed TrueType font can draw the new text in place of '{}'",
+                    span.font.base_font
+                ))
+            })?
+        };
         // Simple TrueType subsets cannot currently be expanded in place by the
         // re-subsetter. Embed the full installed face so all replacement glyphs
         // have outlines and retain the closest original family/style.

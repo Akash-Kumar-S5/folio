@@ -1049,3 +1049,96 @@ pub(super) fn spaced_control_mappings(
     })?;
     Ok(Some(saved))
 }
+
+/// Redraw `span` as a run of one glyph the font already has, repeated so
+/// that harumi's text search finds it exactly once on the page. Returns the
+/// new bytes and the span pointing at that run, or None when no candidate
+/// works.
+pub(super) fn make_span_unique(
+    bytes: &[u8],
+    page_index: usize,
+    span: &TextSpan,
+) -> Result<Option<(Vec<u8>, TextSpan)>> {
+    let pdf = lopdf::Document::load_mem(bytes)
+        .map_err(|error| FolioError::Other(format!("could not reopen PDF: {error}")))?;
+    let Some(page_id) = pdf.get_pages().values().nth(page_index).copied() else {
+        return Ok(None);
+    };
+    let page_text = interpret_page(&pdf, page_id);
+    let Ok(records) = select_span_records(&page_text, span) else {
+        return Ok(None);
+    };
+    let anchor = records[0].start;
+    let decoder = &page_text.decoders[records[0].font_id];
+    let mut glyphs = decoder
+        .reverse_map(span.font.embedded)
+        .into_keys()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect::<Vec<_>>();
+    // Rare-looking text first: capitals, lower case, digits, punctuation.
+    glyphs.sort_unstable_by_key(|c| (!c.is_uppercase(), !c.is_lowercase(), !c.is_numeric(), *c));
+    let page_number = u32::try_from(page_index + 1)
+        .map_err(|_| FolioError::Other("page index is too large".into()))?;
+    let left = RewriteLayout {
+        align: LineAlign::Left,
+        fit_width: false,
+    };
+    let length = span
+        .text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .count()
+        .max(3);
+    for placeholder in glyphs
+        .iter()
+        .flat_map(|c| [length, length + 3].map(|n| c.to_string().repeat(n)))
+        .take(24)
+    {
+        let Ok(pieces) = encode_for_span(&pdf, page_index, span, &placeholder, left) else {
+            continue;
+        };
+        let unique = rewrite_span_in_place(
+            bytes,
+            Replacement::Pieces(pieces),
+            page_index,
+            span,
+            &placeholder,
+            left,
+        )?;
+        // harumi's own search (which also matches across adjacent runs)
+        // must find the placeholder exactly once.
+        let Ok(mut probe) = harumi::Document::from_bytes(&unique) else {
+            continue;
+        };
+        if !matches!(
+            probe
+                .page(page_number)
+                .and_then(|mut page| page.replace_text_preserve_font(&placeholder, &placeholder)),
+            Ok(1)
+        ) {
+            continue;
+        }
+        let edited = lopdf::Document::load_mem(&unique)
+            .map_err(|error| FolioError::Other(format!("could not reopen PDF: {error}")))?;
+        let Some(edited_page) = edited.get_pages().values().nth(page_index).copied() else {
+            return Ok(None);
+        };
+        let edited_text = interpret_page(&edited, edited_page);
+        let Some(record) = edited_text.records.iter().find(|record| {
+            record.font_resource == span.font.resource
+                && record.text == placeholder
+                && distance(record.start, anchor) < 0.5
+        }) else {
+            continue;
+        };
+        let ShowSource::Page(stream_index) = record.source else {
+            continue;
+        };
+        let mut unique_span = span.clone();
+        unique_span.text = placeholder;
+        unique_span.id.stream_index = stream_index;
+        unique_span.id.first_op_index = record.offset;
+        return Ok(Some((unique, unique_span)));
+    }
+    Ok(None)
+}

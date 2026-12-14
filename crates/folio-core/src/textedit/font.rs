@@ -256,7 +256,7 @@ pub(super) fn expand_simple_true_type_font(
     full_font: &[u8],
     old_text: &str,
     new_text: &str,
-) -> Result<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
     use lopdf::Object;
 
     let mut pdf = lopdf::Document::load_mem(bytes)
@@ -298,17 +298,28 @@ pub(super) fn expand_simple_true_type_font(
     let used_codes = used_simple_font_codes(&pdf, page_id, resource)?;
     // Codes come from the font's own /Encoding (WinAnsi, MacRoman, ...),
     // never an assumed one.
-    let base_codes = pdf
+    let font = pdf
         .get_object(font_id)
         .and_then(Object::as_dict)
-        .map(|font| encoding_codes(&pdf, font))
         .map_err(|error| FolioError::Other(error.to_string()))?;
+    let descriptor_flags = font
+        .get(b"FontDescriptor")
+        .ok()
+        .and_then(|object| resolve(&pdf, object))
+        .and_then(|object| object.as_dict().ok())
+        .and_then(|descriptor| descriptor.get(b"Flags").ok())
+        .and_then(|object| object.as_i64().ok())
+        .unwrap_or(0);
+    // A symbolic font without /Encoding reaches its glyphs through the
+    // subset's own cmap, which the full font does not share: its codes
+    // cannot be kept, so it is not expanded (the caller substitutes).
+    if font.get(b"Encoding").is_err() && descriptor_flags & 4 != 0 {
+        return Ok(None);
+    }
+    let base_codes = encoding_codes(&pdf, font);
     let mut custom_codes = std::collections::HashMap::<char, u8>::new();
     let mut reserved_codes = used_codes;
-    for character in new_text
-        .chars()
-        .filter(|character| !old_text.contains(*character))
-    {
+    for character in new_text.chars() {
         if base_codes.contains_key(&character) || custom_codes.contains_key(&character) {
             continue;
         }
@@ -372,14 +383,14 @@ pub(super) fn expand_simple_true_type_font(
     let mut first = old_first;
     let mut last = old_last;
     let mut additions = Vec::new();
-    for character in new_text
-        .chars()
-        .filter(|character| !old_text.contains(*character))
-    {
-        let code = base_codes
-            .get(&character)
-            .copied()
-            .or_else(|| custom_codes.get(&character).copied());
+    for character in new_text.chars() {
+        // New codes always need a width; existing codes only when the old
+        // text did not draw that character (its glyph may be missing).
+        let code = custom_codes.get(&character).copied().or_else(|| {
+            (!old_text.contains(character))
+                .then(|| base_codes.get(&character).copied())
+                .flatten()
+        });
         if let Some(code) = code {
             additions.push((code, character));
             first = first.min(code);
@@ -416,12 +427,42 @@ pub(super) fn expand_simple_true_type_font(
     if !custom_codes.is_empty() {
         append_encoding_differences(font, &custom_codes)?;
     }
+    let to_unicode = font
+        .get(b"ToUnicode")
+        .ok()
+        .and_then(|object| object.as_reference().ok());
+    // New codes must extract as their characters.
+    if let Some(cmap_id) = to_unicode
+        && !custom_codes.is_empty()
+        && let Ok(stream) = pdf.get_object_mut(cmap_id).and_then(Object::as_stream_mut)
+        && let Ok(data) = stream.decompressed_content()
+    {
+        let text = String::from_utf8_lossy(&data).into_owned();
+        if let Some(at) = text.rfind("endcmap") {
+            let mut entries = custom_codes.iter().collect::<Vec<_>>();
+            entries.sort_by_key(|(_, code)| **code);
+            let mut block = format!("{} beginbfchar\n", entries.len());
+            for (character, code) in entries {
+                let unicode: String = character
+                    .encode_utf16(&mut [0; 2])
+                    .iter()
+                    .map(|unit| format!("{unit:04X}"))
+                    .collect();
+                block.push_str(&format!("<{code:02X}> <{unicode}>\n"));
+            }
+            block.push_str("endbfchar\n");
+            let mut updated = text;
+            updated.insert_str(at, &block);
+            stream.set_plain_content(updated.into_bytes());
+            stream.dict.remove(b"Filter");
+        }
+    }
 
     let mut output = Vec::new();
     pdf.save_to(&mut output).map_err(|error| {
         FolioError::Other(format!("could not save expanded TrueType font: {error}"))
     })?;
-    Ok(output)
+    Ok(Some(output))
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -458,4 +499,64 @@ mod tests {
             );
         }
     }
+}
+
+/// Whether `bytes` is a TrueType (glyf-outline) face, the only kind harumi
+/// can subset and embed.
+pub(super) fn is_glyf_font(bytes: &[u8]) -> bool {
+    let read_u16 = |at: usize| {
+        bytes
+            .get(at..at + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+    };
+    let Some(tables) = read_u16(4) else {
+        return false;
+    };
+    (0..tables).any(|index| bytes.get(12 + index * 16..16 + index * 16) == Some(b"glyf"))
+}
+
+/// An installed glyf-based face, as close to `font` as the fallbacks allow,
+/// that has a glyph for every character of `text`.
+pub(super) fn truetype_substitute(font: &SpanFont, text: &str) -> Option<(String, Vec<u8>)> {
+    let style = match (font.bold, font.italic) {
+        (true, true) => "-BoldItalic",
+        (true, false) => "-Bold",
+        (false, true) => "-Italic",
+        (false, false) => "",
+    };
+    let families: &[&str] = if font.monospace {
+        &["CourierNewPSMT", "Courier New", "Courier"]
+    } else if font.serif {
+        &["TimesNewRomanPSMT", "Times New Roman", "Georgia", "Times"]
+    } else {
+        &[
+            "Helvetica",
+            "ArialMT",
+            "Arial",
+            "Arial Unicode MS",
+            "Verdana",
+        ]
+    };
+    let mut names = Vec::new();
+    for family in families {
+        if !style.is_empty() {
+            names.push(format!("{family}{style}"));
+        }
+        names.push((*family).to_owned());
+    }
+    names.push("ArialUnicodeMS".to_owned());
+    names.into_iter().find_map(|name| {
+        let candidate = SpanFont {
+            base_font: name.clone(),
+            family: name,
+            ..font.clone()
+        };
+        installed_font(&candidate, true).filter(|(_, bytes)| {
+            is_glyf_font(bytes)
+                && text
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .all(|c| harumi::font_covers_char(bytes, c))
+        })
+    })
 }

@@ -8,6 +8,8 @@ mod signature;
 mod state;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod session_tests;
 mod toolbar;
 
 use crate::app::FolioApp;

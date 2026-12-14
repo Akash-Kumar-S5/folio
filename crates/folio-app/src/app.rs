@@ -6,6 +6,21 @@ use gpui::{
     PathPromptOptions, PromptLevel, Render, Styled, Subscription, WeakEntity, Window, div,
 };
 use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+static STARTUP_AT: OnceLock<Instant> = OnceLock::new();
+
+pub(crate) fn startup_trace(event: &str) {
+    if std::env::var_os("FOLIO_STARTUP_TRACE").is_none() {
+        return;
+    }
+    let start = STARTUP_AT.get_or_init(Instant::now);
+    eprintln!(
+        "[folio-startup] +{:.3}s {event}",
+        start.elapsed().as_secs_f64()
+    );
+}
 
 #[path = "find.rs"]
 mod find;
@@ -40,6 +55,8 @@ pub struct FolioApp {
 
 impl FolioApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        startup_trace("FolioApp::new begin");
+        window.on_next_frame(|_, _| startup_trace("first window frame complete"));
         let weak = cx.entity().downgrade();
         let close_weak = weak.clone();
         window.on_window_should_close(cx, move |window, cx| {
@@ -57,7 +74,9 @@ impl FolioApp {
             if path.is_file() {
                 let title = document_title(&path, false);
                 window.set_window_title(&title);
+                startup_trace("EditorView::new begin (argv PDF)");
                 let editor = cx.new(|cx| EditorView::new(weak, path, false, window, cx));
+                startup_trace("EditorView::new end (argv PDF)");
                 let mut app = Self {
                     screen: Screen::Editor(editor),
                     window_title: title,
@@ -71,10 +90,12 @@ impl FolioApp {
                 if let Some(editor) = editor {
                     app.track_editor(&editor, cx);
                 }
+                startup_trace("FolioApp::new end (editor)");
                 return app;
             }
         }
         let home = cx.new(|cx| HomeView::new(weak, window, cx));
+        startup_trace("FolioApp::new end (home)");
         Self {
             screen: Screen::Home(home),
             window_title: "Folio".into(),
@@ -105,7 +126,9 @@ impl FolioApp {
             }
             Navigate::OpenEditor { path, sign_mode } => {
                 window.set_window_title(&document_title(&path, false));
+                startup_trace("EditorView::new begin (navigation)");
                 let editor = cx.new(|cx| EditorView::new(weak, path, sign_mode, window, cx));
+                startup_trace("EditorView::new end (navigation)");
                 self.track_editor(&editor, cx);
                 Screen::Editor(editor)
             }
@@ -139,6 +162,7 @@ impl FolioApp {
                 .and_then(|extension| extension.to_str())
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
         {
+            startup_trace("open_pdf event accepted");
             self.navigate(
                 Navigate::OpenEditor {
                     path,
@@ -352,6 +376,19 @@ mod tests {
 
 impl Render for FolioApp {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        static FIRST_ROOT_RENDER: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if FIRST_ROOT_RENDER
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            startup_trace("first root render begin");
+        }
         if _window.window_title() != self.window_title {
             _window.set_window_title(&self.window_title);
         }

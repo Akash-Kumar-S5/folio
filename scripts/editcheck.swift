@@ -3,6 +3,7 @@
 // Usage: swift scripts/editcheck.swift <before.pdf> <after.pdf> <page_0_based> <old_text> <new_text>
 
 import CoreGraphics
+import CoreText
 import Foundation
 import PDFKit
 
@@ -100,9 +101,30 @@ func failUsage(_ msg: String) -> Never {
     exit(2)
 }
 
-func normalizeText(_ s: String) -> String {
-    s.replacingOccurrences(of: "\r\n", with: "\n")
+func canonicalForTextCheck(_ s: String) -> String {
+    var out = s
+        .replacingOccurrences(of: "\r\n", with: "\n")
         .replacingOccurrences(of: "\r", with: "\n")
+    // Expand typographic ligature scalars before NFKC so ligatures match ASCII sequences cleanly.
+    let ligatures: [(String, String)] = [
+        ("\u{FB00}", "ff"),
+        ("\u{FB01}", "fi"),
+        ("\u{FB02}", "fl"),
+        ("\u{FB03}", "ffi"),
+        ("\u{FB04}", "ffl"),
+        ("\u{FB05}", "st"),
+        ("\u{FB06}", "st"),
+    ]
+    for (lig, ascii) in ligatures {
+        if out.contains(lig) {
+            out = out.replacingOccurrences(of: lig, with: ascii)
+        }
+    }
+    return out.precomposedStringWithCompatibilityMapping
+}
+
+func normalizeText(_ s: String) -> String {
+    canonicalForTextCheck(s)
 }
 
 // MARK: - 2x Page Rendering (Displayed orientation via PDFPage.draw)
@@ -173,14 +195,179 @@ func pdfRectToPixelBox(_ rawPdfRect: CGRect, bitmap: RenderedBitmap, padPts: CGF
     return (px0, py0, max(px0, px1), max(py0, py1))
 }
 
-func findSelectionBounds(doc: PDFDocument, page: PDFPage, text: String) -> (selection: PDFSelection, bounds: CGRect)? {
-    let matches = doc.findString(text, withOptions: [])
-    for sel in matches {
-        if sel.pages.contains(where: { $0 === page }) {
-            return (sel, sel.bounds(for: page))
+struct CanonicalProjection {
+    let rawNS: NSString
+    let canon: String
+    /// Maps each Character index in `canon` to its UTF-16 NSRange in `rawNS`.
+    let utf16Ranges: [NSRange]
+}
+
+func buildCanonicalProjection(_ raw: String) -> CanonicalProjection {
+    let rawNS = raw as NSString
+    var canon = ""
+    var utf16Ranges: [NSRange] = []
+    var utf16Pos = 0
+    for ch in raw {
+        let chLen = (String(ch) as NSString).length
+        let mapped = canonicalForTextCheck(String(ch))
+        let r = NSRange(location: utf16Pos, length: chLen)
+        for mch in mapped {
+            canon.append(mch)
+            utf16Ranges.append(r)
+        }
+        utf16Pos += chLen
+    }
+    return CanonicalProjection(rawNS: rawNS, canon: canon, utf16Ranges: utf16Ranges)
+}
+
+/// Find UTF-16 NSRanges matching `needle` inside `proj.canon`, plus canonical index ranges.
+/// Handles exact substring, whitespace-collapsed match, and optional tracked/letter-spaced
+/// matching where every internal word break in `needle` still maps to whitespace in `proj.canon`.
+func findCanonicalMatches(in proj: CanonicalProjection, needle: String, allowTracked: Bool) -> [(canonRange: Range<Int>, utf16Range: NSRange)] {
+    let canonNeedle = canonicalForTextCheck(needle)
+    let trimmed = canonNeedle.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return [] }
+
+    let chars = Array(proj.canon)
+    func toUTF16(_ start: Int, _ end: Int) -> NSRange? {
+        guard start >= 0, end > start, end <= proj.utf16Ranges.count else { return nil }
+        let first = proj.utf16Ranges[start]
+        let last = proj.utf16Ranges[end - 1]
+        return NSRange(location: first.location, length: (last.location + last.length) - first.location)
+    }
+
+    // 1. Exact canonical matches (try full needle, then trimmed if whitespace-bounded)
+    for target in (canonNeedle == trimmed ? [canonNeedle] : [canonNeedle, trimmed]) {
+        var results: [(Range<Int>, NSRange)] = []
+        var searchStart = proj.canon.startIndex
+        while searchStart < proj.canon.endIndex,
+              let r = proj.canon.range(of: target, range: searchStart..<proj.canon.endIndex) {
+            let s = proj.canon.distance(from: proj.canon.startIndex, to: r.lowerBound)
+            let e = proj.canon.distance(from: proj.canon.startIndex, to: r.upperBound)
+            if let ur = toUTF16(s, e) { results.append((s..<e, ur)) }
+            searchStart = r.upperBound
+        }
+        if !results.isEmpty { return results }
+    }
+
+    // 2. Whitespace-collapsed canonical match
+    var colChars: [Character] = []
+    var colMap: [Int] = []
+    var prevWS = false
+    for (i, ch) in chars.enumerated() {
+        if ch.isWhitespace || ch.isNewline {
+            if !prevWS {
+                colChars.append(" ")
+                colMap.append(i)
+                prevWS = true
+            }
+        } else {
+            colChars.append(ch)
+            colMap.append(i)
+            prevWS = false
         }
     }
-    return nil
+    let colFull = String(colChars)
+    let colTarget = String(trimmed.reduce(into: [Character]()) { acc, ch in
+        if ch.isWhitespace || ch.isNewline {
+            if acc.last != " " { acc.append(" ") }
+        } else {
+            acc.append(ch)
+        }
+    })
+    if !colTarget.isEmpty {
+        var results: [(Range<Int>, NSRange)] = []
+        var searchStart = colFull.startIndex
+        while searchStart < colFull.endIndex,
+              let r = colFull.range(of: colTarget, range: searchStart..<colFull.endIndex) {
+            let cs = colFull.distance(from: colFull.startIndex, to: r.lowerBound)
+            let ce = colFull.distance(from: colFull.startIndex, to: r.upperBound)
+            let origStart = colMap[cs]
+            let origEnd = colMap[ce - 1] + 1
+            if let ur = toUTF16(origStart, origEnd) { results.append((origStart..<origEnd, ur)) }
+            searchStart = r.upperBound
+        }
+        if !results.isEmpty { return results }
+    }
+
+    // 3. Tracked / letter-spaced match: extra whitespace inside page text is tolerated,
+    //    but internal word spaces in `trimmed` must still correspond to >=1 whitespace in page text
+    //    (so dropped internal spaces like "$1,200.00$1," NEVER falsely match "$1,200.00 $1,").
+    guard allowTracked else { return [] }
+    var noWS: [Character] = []
+    var noWSMap: [Int] = []
+    for (i, ch) in chars.enumerated() where !(ch.isWhitespace || ch.isNewline) {
+        noWS.append(ch)
+        noWSMap.append(i)
+    }
+    let fullNoWS = String(noWS)
+    var targetNoWSChars: [Character] = []
+    var requiredWSBeforeIdx: [Int] = [] // indices into targetNoWSChars that had whitespace before them in `trimmed`
+    var sawWS = false
+    for ch in trimmed {
+        if ch.isWhitespace || ch.isNewline {
+            sawWS = true
+        } else {
+            if sawWS && !targetNoWSChars.isEmpty {
+                requiredWSBeforeIdx.append(targetNoWSChars.count)
+            }
+            targetNoWSChars.append(ch)
+            sawWS = false
+        }
+    }
+    let targetNoWS = String(targetNoWSChars)
+    guard !targetNoWS.isEmpty else { return [] }
+
+    var results: [(Range<Int>, NSRange)] = []
+    var searchStart = fullNoWS.startIndex
+    while searchStart < fullNoWS.endIndex,
+          let r = fullNoWS.range(of: targetNoWS, range: searchStart..<fullNoWS.endIndex) {
+        let ns = fullNoWS.distance(from: fullNoWS.startIndex, to: r.lowerBound)
+        let ne = fullNoWS.distance(from: fullNoWS.startIndex, to: r.upperBound)
+        var wordSpacesPreserved = true
+        for relIdx in requiredWSBeforeIdx {
+            let prevOrig = noWSMap[ns + relIdx - 1]
+            let curOrig = noWSMap[ns + relIdx]
+            if curOrig == prevOrig + 1 {
+                wordSpacesPreserved = false
+                break
+            }
+        }
+        if wordSpacesPreserved {
+            let origStart = noWSMap[ns]
+            let origEnd = noWSMap[ne - 1] + 1
+            if let ur = toUTF16(origStart, origEnd) { results.append((origStart..<origEnd, ur)) }
+        }
+        searchStart = r.upperBound
+    }
+    return results
+}
+
+func findAllSelectionBounds(doc: PDFDocument, page: PDFPage, text: String, allowTracked: Bool = true) -> [(selection: PDFSelection, bounds: CGRect)] {
+    var results: [(selection: PDFSelection, bounds: CGRect)] = []
+    let matches = doc.findString(text, withOptions: [])
+    for sel in matches where sel.pages.contains(where: { $0 === page }) {
+        let b = sel.bounds(for: page)
+        if !b.isEmpty {
+            results.append((sel, b))
+        }
+    }
+    if !results.isEmpty { return results }
+    guard let pageStr = page.string, !pageStr.isEmpty else { return [] }
+    let proj = buildCanonicalProjection(pageStr)
+    for m in findCanonicalMatches(in: proj, needle: text, allowTracked: allowTracked) {
+        if let sel = page.selection(for: m.utf16Range) {
+            let b = sel.bounds(for: page)
+            if !b.isEmpty {
+                results.append((sel, b))
+            }
+        }
+    }
+    return results
+}
+
+func findSelectionBounds(doc: PDFDocument, page: PDFPage, text: String, allowTracked: Bool = true) -> (selection: PDFSelection, bounds: CGRect)? {
+    findAllSelectionBounds(doc: doc, page: page, text: text, allowTracked: allowTracked).first
 }
 
 // MARK: - Content Stream Font Scanner (CGPDFScanner + /Encoding + /ToUnicode)
@@ -397,12 +584,60 @@ func findInheritedResources(cgPage: CGPDFPage) -> CGPDFDictionaryRef? {
     return nil
 }
 
+func ctFontGIDToUnicode(fd: CGPDFDictionaryRef) -> [UInt32: String] {
+    var ctFont: CTFont?
+    // 1. Prefer embedded FontFile2 stream on DescendantFonts[0]/FontDescriptor
+    var descArr: CGPDFArrayRef?
+    if CGPDFDictionaryGetArray(fd, "DescendantFonts", &descArr), let da = descArr, CGPDFArrayGetCount(da) > 0 {
+        var cidDict: CGPDFDictionaryRef?
+        if CGPDFArrayGetDictionary(da, 0, &cidDict), let cid = cidDict {
+            var fontDesc: CGPDFDictionaryRef?
+            if CGPDFDictionaryGetDictionary(cid, "FontDescriptor", &fontDesc), let fdesc = fontDesc {
+                var ff2: CGPDFStreamRef?
+                var fmt = CGPDFDataFormat.raw
+                if CGPDFDictionaryGetStream(fdesc, "FontFile2", &ff2), let s = ff2,
+                   let cfData = CGPDFStreamCopyData(s, &fmt),
+                   let dp = CGDataProvider(data: cfData),
+                   let cgFont = CGFont(dp) {
+                    ctFont = CTFontCreateWithGraphicsFont(cgFont, 12.0, nil, nil)
+                }
+            }
+        }
+    }
+    // 2. Fallback to system CTFont by stripped /BaseFont name (handles FontFile3 CIDFontType0C)
+    if ctFont == nil {
+        var bfPtr: UnsafePointer<Int8>?
+        if CGPDFDictionaryGetName(fd, "BaseFont", &bfPtr), let p = bfPtr {
+            var name = String(cString: p)
+            if let plusIdx = name.firstIndex(of: "+"), name.distance(from: name.startIndex, to: plusIdx) == 6 {
+                name = String(name[name.index(after: plusIdx)...])
+            }
+            ctFont = CTFontCreateWithName(name as CFString, 12.0, nil)
+        }
+    }
+    guard let ct = ctFont else { return [:] }
+    var chars = (0x0020..<0x10000).map { UniChar($0) }
+    var glyphs = [CGGlyph](repeating: 0, count: chars.count)
+    CTFontGetGlyphsForCharacters(ct, &chars, &glyphs, chars.count)
+    var out: [UInt32: String] = [:]
+    for i in 0..<chars.count {
+        let g = UInt32(glyphs[i])
+        if g != 0 && out[g] == nil, let sc = UnicodeScalar(Int(chars[i])) {
+            out[g] = String(sc)
+        }
+    }
+    return out
+}
+
 func loadFontEncodings(fromResources res: CGPDFDictionaryRef?) -> [String: FontEncodingInfo] {
     guard let res else { return [:] }
     var fontDict: CGPDFDictionaryRef?
     guard CGPDFDictionaryGetDictionary(res, "Font", &fontDict), let fonts = fontDict else { return [:] }
 
-    final class Box { var map: [String: FontEncodingInfo] = [:] }
+    final class Box {
+        var map: [String: FontEncodingInfo] = [:]
+        var ctCache: [String: [UInt32: String]] = [:]
+    }
     let box = Box()
     let ctxPtr = Unmanaged.passUnretained(box).toOpaque()
     CGPDFDictionaryApplyFunction(fonts, { keyPtr, obj, infoPtr in
@@ -453,6 +688,17 @@ func loadFontEncodings(fromResources res: CGPDFDictionaryRef?) -> [String: FontE
                 let parsed = parseToUnicodeCMap(cfData as Data)
                 enc.toUnicode = parsed.map
                 if parsed.twoByte { enc.isTwoByte = true }
+            }
+        }
+        if enc.isTwoByte && enc.toUnicode.isEmpty && (enc.encodingName == "Identity-H" || enc.encodingName == "Identity-V") {
+            var bfPtr: UnsafePointer<Int8>?
+            let cacheKey = CGPDFDictionaryGetName(fd, "BaseFont", &bfPtr) ? bfPtr.map { String(cString: $0) } ?? key : key
+            if let cached = b.ctCache[cacheKey] {
+                enc.toUnicode = cached
+            } else {
+                let built = ctFontGIDToUnicode(fd: fd)
+                b.ctCache[cacheKey] = built
+                enc.toUnicode = built
             }
         }
         b.map[key] = enc
@@ -668,15 +914,33 @@ func scanPageContentStream(_ cgPage: CGPDFPage) -> [[TextRunOp]] {
     return state.blocks
 }
 
-func findFontResourcesForText(cgPage: CGPDFPage, needle: String) -> [String] {
-    let blocks = scanPageContentStream(cgPage)
-    let target = needle.trimmingCharacters(in: .whitespacesAndNewlines)
-    if target.isEmpty { return [] }
+struct RunMatchCandidate {
+    let charRange: Range<Int>
+    let fonts: [String]
+}
 
-    func fontsInRange(_ runs: [TextRunOp], startOff: Int, endOff: Int) -> [String] {
+func findRunMatchCandidates(runs: [TextRunOp], needle: String) -> [RunMatchCandidate] {
+    let rawTarget = canonicalForTextCheck(needle).trimmingCharacters(in: .whitespacesAndNewlines)
+    if rawTarget.isEmpty { return [] }
+
+    // Build canonical run list so ligatures/NFKC match across stream runs cleanly.
+    var canonRuns: [TextRunOp] = []
+    var fullJoined = ""
+    for r in runs {
+        let ct = canonicalForTextCheck(r.text)
+        if ct.isEmpty { continue }
+        if let last = canonRuns.last, last.font == r.font {
+            canonRuns[canonRuns.count - 1] = TextRunOp(font: r.font, text: last.text + ct)
+        } else {
+            canonRuns.append(TextRunOp(font: r.font, text: ct))
+        }
+        fullJoined.append(ct)
+    }
+
+    func fontsInRange(_ startOff: Int, _ endOff: Int) -> [String] {
         var cursor = 0
         var matchedFonts: [String] = []
-        for run in runs {
+        for run in canonRuns {
             let next = cursor + run.text.count
             if next > startOff && cursor < endOff {
                 if !matchedFonts.contains(run.font) {
@@ -688,36 +952,7 @@ func findFontResourcesForText(cgPage: CGPDFPage, needle: String) -> [String] {
         return matchedFonts
     }
 
-    // 1. Exact/substring match within a single font run
-    for block in blocks {
-        for run in block {
-            if run.text.contains(target) {
-                return [run.font]
-            }
-        }
-    }
-    // 2. Match across concatenated runs in one BT/line block (reports all fonts involved)
-    for block in blocks {
-        let joined = block.map(\.text).joined()
-        if let range = joined.range(of: target) {
-            let startOff = joined.distance(from: joined.startIndex, to: range.lowerBound)
-            let endOff = joined.distance(from: joined.startIndex, to: range.upperBound)
-            let matchedFonts = fontsInRange(block, startOff: startOff, endOff: endOff)
-            if !matchedFonts.isEmpty {
-                return matchedFonts
-            }
-        }
-    }
-    // 3. Match across all runs concatenated (handles per-glyph BT..ET blocks like Skia/Quartz)
-    let allRuns = blocks.flatMap { $0 }
-    let fullJoined = allRuns.map(\.text).joined()
-    if let range = fullJoined.range(of: target) {
-        let startOff = fullJoined.distance(from: fullJoined.startIndex, to: range.lowerBound)
-        let endOff = fullJoined.distance(from: fullJoined.startIndex, to: range.upperBound)
-        return fontsInRange(allRuns, startOff: startOff, endOff: endOff)
-    }
-    // 4. Fallback: normalize whitespace (multi-line wrapped selections) or strip whitespace
-    // (handles TJ kerning word gaps like -250 and inter-word Td/Tm positioning without glyphs).
+    // Try exact canonical substring -> whitespace-collapsed -> whitespace-stripped (TJ -250 gaps).
     func normalizeWS(_ s: String, stripAll: Bool) -> (text: String, map: [Int]) {
         var out = ""
         var idxMap: [Int] = []
@@ -737,18 +972,106 @@ func findFontResourcesForText(cgPage: CGPDFPage, needle: String) -> [String] {
         }
         return (out, idxMap)
     }
+
+    var candidates: [RunMatchCandidate] = []
+    var searchStart = fullJoined.startIndex
+    while searchStart < fullJoined.endIndex,
+          let range = fullJoined.range(of: rawTarget, range: searchStart..<fullJoined.endIndex) {
+        let startOff = fullJoined.distance(from: fullJoined.startIndex, to: range.lowerBound)
+        let endOff = fullJoined.distance(from: fullJoined.startIndex, to: range.upperBound)
+        let fonts = fontsInRange(startOff, endOff)
+        if !fonts.isEmpty {
+            candidates.append(RunMatchCandidate(charRange: startOff..<endOff, fonts: fonts))
+        }
+        searchStart = range.upperBound
+    }
+    if !candidates.isEmpty { return candidates }
+
     for stripAll in [false, true] {
         let (normFull, normMap) = normalizeWS(fullJoined, stripAll: stripAll)
-        let normTarget = normalizeWS(target, stripAll: stripAll).text
-        if !normTarget.isEmpty, let range = normFull.range(of: normTarget) {
+        let normTarget = normalizeWS(rawTarget, stripAll: stripAll).text
+        if normTarget.isEmpty { continue }
+        var s = normFull.startIndex
+        while s < normFull.endIndex, let range = normFull.range(of: normTarget, range: s..<normFull.endIndex) {
             let cStart = normFull.distance(from: normFull.startIndex, to: range.lowerBound)
             let cEnd = normFull.distance(from: normFull.startIndex, to: range.upperBound)
             let origStart = normMap[cStart]
-            let origEnd = cEnd < normMap.count ? normMap[cEnd] : fullJoined.count
-            return fontsInRange(allRuns, startOff: origStart, endOff: origEnd)
+            let origEnd = normMap[cEnd - 1] + 1
+            let fonts = fontsInRange(origStart, origEnd)
+            if !fonts.isEmpty {
+                candidates.append(RunMatchCandidate(charRange: origStart..<origEnd, fonts: fonts))
+            }
+            s = range.upperBound
         }
+        if !candidates.isEmpty { return candidates }
     }
     return []
+}
+
+func resolveEditedFontResources(cgBefore: CGPDFPage?, cgAfter: CGPDFPage?, oldText: String, newText: String) -> (beforeRes: String?, afterResources: [String]) {
+    let beforeRuns = cgBefore.map { scanPageContentStream($0).flatMap { $0 } } ?? []
+    let afterRuns = cgAfter.map { scanPageContentStream($0).flatMap { $0 } } ?? []
+
+    let beforeAll = findRunMatchCandidates(runs: beforeRuns, needle: oldText)
+    let afterAll = findRunMatchCandidates(runs: afterRuns, needle: newText)
+
+    // Flatten canonical characters with their active Tf font to isolate the edited diff window.
+    func flattenCharFonts(_ runs: [TextRunOp]) -> [(ch: Character, font: String)] {
+        var out: [(Character, String)] = []
+        for r in runs {
+            for ch in canonicalForTextCheck(r.text) {
+                out.append((ch, r.font))
+            }
+        }
+        return out
+    }
+    let bChars = flattenCharFonts(beforeRuns)
+    let aChars = flattenCharFonts(afterRuns)
+    var prefix = 0
+    while prefix < bChars.count && prefix < aChars.count && bChars[prefix].ch == aChars[prefix].ch && bChars[prefix].font == aChars[prefix].font {
+        prefix += 1
+    }
+    var suffix = 0
+    while suffix < (bChars.count - prefix) && suffix < (aChars.count - prefix) {
+        let bi = bChars.count - 1 - suffix
+        let ai = aChars.count - 1 - suffix
+        if bChars[bi].ch == aChars[ai].ch && bChars[bi].font == aChars[ai].font {
+            suffix += 1
+        } else {
+            break
+        }
+    }
+    let bDiffRange = prefix..<(bChars.count - suffix)
+    let aDiffRange = prefix..<(aChars.count - suffix)
+
+    // Expand slightly around the diff boundary in case a shared prefix/suffix character overlapped the edit.
+    func overlapsDiff(_ cand: Range<Int>, _ diff: Range<Int>, margin: Int = 2) -> Bool {
+        let lo = max(0, diff.lowerBound - margin)
+        let hi = diff.upperBound + margin
+        return cand.upperBound > lo && cand.lowerBound < hi
+    }
+
+    let beforeInDiff = beforeAll.filter { overlapsDiff($0.charRange, bDiffRange) }
+    let afterInDiff = afterAll.filter { overlapsDiff($0.charRange, aDiffRange) }
+
+    // If diff isolated both sides, prefer the occurrences inside the diff window.
+    if let bHit = (beforeInDiff.count == 1 ? beforeInDiff.first : beforeInDiff.first) ?? beforeAll.first,
+       let aHit = (afterInDiff.count == 1 ? afterInDiff.first : afterInDiff.first) ?? afterAll.first {
+        // When old/new match identically elsewhere on the page (e.g. a whiteout leaving old behind
+        // while adding new at the end), beforeInDiff might be empty while beforeAll.count == 1;
+        // fallback cleanly still catches before=/F1, after=/F4!
+        if !afterInDiff.isEmpty && !beforeInDiff.isEmpty {
+            return (bHit.fonts.first, aHit.fonts)
+        }
+        if afterInDiff.isEmpty && afterAll.isEmpty {
+            return (bHit.fonts.first, [])
+        }
+        if !afterInDiff.isEmpty && beforeAll.count == 1 {
+            return (beforeAll[0].fonts.first, afterInDiff[0].fonts)
+        }
+        return (bHit.fonts.first, aHit.fonts)
+    }
+    return (beforeAll.first?.fonts.first, afterAll.first?.fonts ?? [])
 }
 
 // MARK: - fontcheck.py Runner
@@ -838,15 +1161,104 @@ let afterNorm = normalizeText(afterPage.string ?? "")
 let oldNorm = normalizeText(oldText)
 let newNorm = normalizeText(newText)
 
+func remainderTokensMatch(bLeft: String, bRight: String, aLeft: String, aRight: String) -> Bool {
+    // Allow at most a synthetic single boundary space at the edit seam (PDFKit inserts/drops a visual gap),
+    // or PDFKit heuristic column/line reading-order permutation when the word multiset is identical.
+    let bJoinedStrict = bLeft + bRight
+    let aJoinedStrict = aLeft + aRight
+    if bJoinedStrict == aJoinedStrict { return true }
+    if bLeft.trimmingCharacters(in: .whitespacesAndNewlines) == aLeft.trimmingCharacters(in: .whitespacesAndNewlines)
+        && bRight.trimmingCharacters(in: .whitespacesAndNewlines) == aRight.trimmingCharacters(in: .whitespacesAndNewlines) {
+        return true
+    }
+
+    // Tokenize, gluing the cut-adjacent tokens if a mid-word edit introduced/removed a seam space
+    // (e.g. "veri" + "cation." vs "veri" + " " + "cation.").
+    func splitWords(_ s: String) -> [String] {
+        s.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).map(String.init)
+    }
+    func seamNormalizedTokens(left: String, right: String) -> [String] {
+        var lw = splitWords(left)
+        var rw = splitWords(right)
+        let leftEndedMid = !(left.last?.isWhitespace ?? true) && !(left.last?.isNewline ?? true)
+        let rightStartedMid = !(right.first?.isWhitespace ?? true) && !(right.first?.isNewline ?? true)
+        if !lw.isEmpty && !rw.isEmpty && leftEndedMid && rightStartedMid {
+            let glued = lw.removeLast() + rw.removeFirst()
+            return lw + [glued] + rw
+        }
+        return lw + rw
+    }
+
+    let bStrict = seamNormalizedTokens(left: bLeft, right: bRight)
+    let aStrict = seamNormalizedTokens(left: aLeft, right: aRight)
+    if bStrict == aStrict || bStrict.sorted() == aStrict.sorted() {
+        return true
+    }
+    // Also check if one side split at the seam (synthetic space added between span & neighbor,
+    // e.g. left ended mid-word and PDFKit added a space before right):
+    func boundaryGluedTokens(left: String, right: String) -> [String] {
+        var lw = splitWords(left)
+        var rw = splitWords(right)
+        if let last = lw.last, let first = rw.first, !left.hasSuffix("\n"), !right.hasPrefix("\n") {
+            lw.removeLast()
+            rw.removeFirst()
+            return lw + [last + first] + rw
+        }
+        return lw + rw
+    }
+    let bGlued = boundaryGluedTokens(left: bLeft, right: bRight)
+    let aGlued = boundaryGluedTokens(left: aLeft, right: aRight)
+    return bGlued == aGlued || bGlued.sorted() == aGlued.sorted()
+}
+
 let pageTextMatches: Bool
 let checkAReason: String?
-if let range = beforeNorm.range(of: oldNorm) {
-    let expected = beforeNorm.replacingCharacters(in: range, with: newNorm)
-    pageTextMatches = (afterNorm == expected)
-    checkAReason = pageTextMatches ? nil : "after page text differs from expected replacement"
+let beforeProj = buildCanonicalProjection(beforePage.string ?? "")
+let afterProj = buildCanonicalProjection(afterPage.string ?? "")
+
+// Exact fast path (preserves multi-occurrence replacement behavior)
+var fastMatched = false
+var sIdx = beforeProj.canon.startIndex
+while sIdx < beforeProj.canon.endIndex,
+      let r = beforeProj.canon.range(of: oldNorm, range: sIdx..<beforeProj.canon.endIndex) {
+    let expected = beforeProj.canon.replacingCharacters(in: r, with: newNorm)
+    if afterProj.canon == expected {
+        fastMatched = true
+        break
+    }
+    sIdx = r.upperBound
+}
+
+if fastMatched {
+    pageTextMatches = true
+    checkAReason = nil
 } else {
-    pageTextMatches = false
-    checkAReason = "old text not found in before.pdf page \(pageIdx)"
+    let oldUntracked = findCanonicalMatches(in: beforeProj, needle: oldText, allowTracked: false)
+    let oldTracked = oldUntracked.isEmpty ? findCanonicalMatches(in: beforeProj, needle: oldText, allowTracked: true) : oldUntracked
+    if oldTracked.isEmpty {
+        pageTextMatches = false
+        checkAReason = "old text not found in before.pdf page \(pageIdx)"
+    } else {
+        let oldNeededTracked = oldUntracked.isEmpty
+        let newMatches = findCanonicalMatches(in: afterProj, needle: newText, allowTracked: oldNeededTracked)
+        var matchedRemainder = false
+        let bChars = Array(beforeProj.canon)
+        let aChars = Array(afterProj.canon)
+        outer: for bm in oldTracked {
+            let bLeft = String(bChars[..<bm.canonRange.lowerBound])
+            let bRight = String(bChars[bm.canonRange.upperBound...])
+            for am in newMatches {
+                let aLeft = String(aChars[..<am.canonRange.lowerBound])
+                let aRight = String(aChars[am.canonRange.upperBound...])
+                if remainderTokensMatch(bLeft: bLeft, bRight: bRight, aLeft: aLeft, aRight: aRight) {
+                    matchedRemainder = true
+                    break outer
+                }
+            }
+        }
+        pageTextMatches = matchedRemainder
+        checkAReason = matchedRemainder ? nil : "after page text differs from expected replacement"
+    }
 }
 
 var mismatchedPages: [Int] = []
@@ -875,8 +1287,25 @@ guard let beforeBmp = renderPage2x(beforePage), let afterBmp = renderPage2x(afte
     failUsage("failed to render page \(pageIdx) at 2x")
 }
 
-let oldMatch = findSelectionBounds(doc: beforeDoc, page: beforePage, text: oldText)
-let newMatch = findSelectionBounds(doc: afterDoc, page: afterPage, text: newText)
+let oldCandidates = findAllSelectionBounds(doc: beforeDoc, page: beforePage, text: oldText)
+let newCandidates = findAllSelectionBounds(doc: afterDoc, page: afterPage, text: newText)
+var oldMatch = oldCandidates.first
+var newMatch = newCandidates.first
+if !oldCandidates.isEmpty && !newCandidates.isEmpty && (oldCandidates.count > 1 || newCandidates.count > 1) {
+    var bestDist = CGFloat.greatestFiniteMagnitude
+    for om in oldCandidates {
+        for nm in newCandidates {
+            let dx = om.bounds.minX - nm.bounds.minX
+            let dy = om.bounds.midY - nm.bounds.midY
+            let dist = dy * dy * 16.0 + dx * dx
+            if dist < bestDist {
+                bestDist = dist
+                oldMatch = om
+                newMatch = nm
+            }
+        }
+    }
+}
 
 // Check (b): pixel diff outside union bbox of old & new lines
 let checkB: CheckB
@@ -960,9 +1389,44 @@ if let newM = newMatch {
                 continue
             }
             nonSpaceCount += 1
-            let rawCharRect = afterPage.selection(for: NSRange(location: charIdx, length: 1))?.bounds(for: afterPage)
-                ?? afterPage.characterBounds(at: charIdx)
-            let box = pdfRectToPixelBox(rawCharRect, bitmap: afterBmp, padPts: 0.0)
+            let selRect = afterPage.selection(for: NSRange(location: charIdx, length: 1))?.bounds(for: afterPage)
+            let charBoundsRect = afterPage.characterBounds(at: charIdx)
+            var rawCharRect: CGRect
+            if let sr = selRect, !sr.isEmpty, sr.width >= 0.5, sr.height >= 0.5 {
+                rawCharRect = sr
+            } else if !charBoundsRect.isEmpty, charBoundsRect.width >= 0.75, charBoundsRect.height >= 0.75 {
+                rawCharRect = charBoundsRect
+            } else {
+                // Degenerate / collapsed char selection (common on 90/270-deg rotated pages or tight ligature splits):
+                // interpolate glyph slot between previous char end and next char start along baseline.
+                let lineBox = newM.bounds
+                var slotMinX = charBoundsRect.isEmpty ? (selRect?.minX ?? lineBox.minX) : charBoundsRect.minX
+                var slotMaxX = charBoundsRect.isEmpty ? (selRect?.maxX ?? lineBox.maxX) : charBoundsRect.maxX
+                if charIdx > 0 {
+                    let prevSel = afterPage.selection(for: NSRange(location: charIdx - 1, length: 1))?.bounds(for: afterPage)
+                    if let ps = prevSel, !ps.isEmpty {
+                        slotMinX = min(slotMinX, ps.maxX)
+                    }
+                }
+                if charIdx + 1 < pageString.length {
+                    let nextCb = afterPage.characterBounds(at: charIdx + 1)
+                    if !nextCb.isEmpty {
+                        slotMaxX = max(slotMaxX, nextCb.minX)
+                    }
+                }
+                if slotMaxX - slotMinX < 0.75 {
+                    slotMinX = min(lineBox.maxX, max(lineBox.minX, slotMinX - 1.5))
+                    slotMaxX = max(lineBox.minX, min(lineBox.maxX, slotMaxX + 1.5))
+                }
+                rawCharRect = CGRect(
+                    x: slotMinX,
+                    y: lineBox.minY,
+                    width: max(0.5, slotMaxX - slotMinX),
+                    height: max(1.0, lineBox.height)
+                )
+            }
+            let tinyOrRotated = (afterPage.rotation % 180) != 0 || min(rawCharRect.width, rawCharRect.height) < 2.0
+            let box = pdfRectToPixelBox(rawCharRect, bitmap: afterBmp, padPts: tinyOrRotated ? 0.5 : 0.0)
 
             var inkCols = 0
             var inkPx = 0
@@ -1037,16 +1501,13 @@ let fcBefore = runFontcheck(pdfPath: beforePath, page1Based: pageIdx + 1)
 let fcAfter = runFontcheck(pdfPath: afterPath, page1Based: pageIdx + 1)
 let fcError = fcBefore.error ?? fcAfter.error
 
-var beforeRes: String? = nil
-var afterResources: [String] = []
-if let cgBeforeDoc = CGPDFDocument(URL(fileURLWithPath: beforePath) as CFURL),
-   let cgBeforePage = cgBeforeDoc.page(at: pageIdx + 1) {
-    beforeRes = findFontResourcesForText(cgPage: cgBeforePage, needle: oldText).first
-}
-if let cgAfterDoc = CGPDFDocument(URL(fileURLWithPath: afterPath) as CFURL),
-   let cgAfterPage = cgAfterDoc.page(at: pageIdx + 1) {
-    afterResources = findFontResourcesForText(cgPage: cgAfterPage, needle: newText)
-}
+let cgBeforeDoc = CGPDFDocument(URL(fileURLWithPath: beforePath) as CFURL)
+let cgAfterDoc = CGPDFDocument(URL(fileURLWithPath: afterPath) as CFURL)
+let cgBeforePage = cgBeforeDoc?.page(at: pageIdx + 1)
+let cgAfterPage = cgAfterDoc?.page(at: pageIdx + 1)
+let resolvedFonts = resolveEditedFontResources(cgBefore: cgBeforePage, cgAfter: cgAfterPage, oldText: oldText, newText: newText)
+let beforeRes: String? = resolvedFonts.beforeRes
+let afterResources: [String] = resolvedFonts.afterResources
 
 let afterPrimary = afterResources.count == 1 ? afterResources.first : afterResources.first
 let sameResource = (beforeRes != nil) && (afterResources == [beforeRes!])

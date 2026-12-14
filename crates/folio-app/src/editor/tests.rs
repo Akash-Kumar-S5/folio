@@ -1824,11 +1824,6 @@ pub(crate) fn run_ui_sweep(cx: &mut TestAppContext, root: &std::path::Path) {
         files.extend(entries.into_iter().map(|path| (group, path)));
     }
 
-    #[gpui::test]
-    #[ignore = "Corpus sweep reports known editor and engine failures; run explicitly"]
-    fn realworld_and_fonts_ui_sweep(cx: &mut TestAppContext) {
-        run_ui_sweep(cx, &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
-    }
     assert!(!files.is_empty(), "No sweep fixtures found");
     let (editor, cx) = mount_file(cx, 1., files[0].1.clone());
     let mut failures = Vec::new();
@@ -1852,4 +1847,10 @@ pub(crate) fn run_ui_sweep(cx: &mut TestAppContext, root: &std::path::Path) {
         failures.len(),
         failures.join("\n")
     );
+}
+
+#[gpui::test]
+#[ignore = "Corpus sweep reports known editor and engine failures; run explicitly"]
+fn realworld_and_fonts_ui_sweep(cx: &mut TestAppContext) {
+    run_ui_sweep(cx, &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
 }

@@ -55,10 +55,14 @@ fn route_open_file(router: &Arc<Mutex<OpenFileRouter>>, path: PathBuf) {
 }
 
 fn main() {
+    app::startup_trace("main begin");
     let router = Arc::new(Mutex::new(OpenFileRouter::default()));
     let open_router = router.clone();
+    app::startup_trace("platform application builder begin");
     let application = gpui_platform::application();
+    app::startup_trace("platform application builder end");
     application.on_open_urls(move |urls| {
+        app::startup_trace("open URLs event received");
         for path in urls
             .iter()
             .filter_map(|url| app::file_path_from_open_url(url))
@@ -69,7 +73,10 @@ fn main() {
 
     let app_router = router.clone();
     application.run(move |cx: &mut App| {
+        app::startup_trace("GPUI application run begin");
+        app::startup_trace("component initialization begin");
         gpui_component::init(cx);
+        app::startup_trace("component initialization end");
         let bounds = Bounds::centered(None, size(px(1280.), px(860.)), cx);
         let async_cx = cx.to_async();
         if let Ok(mut router) = app_router.lock() {
@@ -86,7 +93,9 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
+                app::startup_trace("window root closure begin");
                 let view = cx.new(|cx| app::FolioApp::new(window, cx));
+                app::startup_trace("window root closure end");
                 if let Ok(mut router) = app_router.lock() {
                     router.app = Some(view.downgrade());
                 }
@@ -98,6 +107,7 @@ fn main() {
             let Ok(window) = window_task.await else {
                 return;
             };
+            app::startup_trace("window task resolved");
             let pending = window_router.lock().ok().and_then(|mut router| {
                 router.window = Some(window.clone());
                 router
