@@ -64,6 +64,13 @@ impl FolioApp {
             false
         });
         window.set_window_title("Folio");
+        // Follow the macOS light/dark appearance (or the user's saved choice) and re-theme on change.
+        theme::sync(window, cx);
+        cx.observe_window_appearance(window, |_, window, cx| {
+            theme::sync(window, cx);
+            cx.notify();
+        })
+        .detach();
         // `folio file.pdf` opens the editor; `folio --sign file.pdf` opens it in sign mode.
         let args: Vec<String> = std::env::args().skip(1).collect();
         if let Some(path) = args

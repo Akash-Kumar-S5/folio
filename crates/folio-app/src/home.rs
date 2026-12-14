@@ -481,6 +481,46 @@ impl HomeView {
         cx.notify();
     }
 
+    /// System / Light / Dark segmented switch. System (the default) follows macOS.
+    fn render_appearance_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = theme::pref();
+        div()
+            .id("appearance-switch")
+            .debug_selector(|| "appearance-switch".into())
+            .flex()
+            .items_center()
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded_full()
+            .bg(theme::surface_alt())
+            .border_1()
+            .border_color(theme::border())
+            .children(theme::AppearancePref::ALL.into_iter().map(|pref| {
+                let selected = pref == current;
+                div()
+                    .id(SharedString::from(format!("appearance-{}", pref.label())))
+                    .px_2p5()
+                    .py(px(3.))
+                    .rounded_full()
+                    .text_xs()
+                    .cursor_pointer()
+                    .when(selected, |el| {
+                        el.bg(theme::surface())
+                            .text_color(theme::ink())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                    })
+                    .when(!selected, |el| {
+                        el.text_color(theme::ink_muted())
+                            .hover(|style| style.text_color(theme::ink()))
+                    })
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        theme::set_pref(pref, window, cx);
+                        cx.notify();
+                    }))
+                    .child(pref.label())
+            }))
+    }
+
     fn render_hero(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
@@ -520,15 +560,22 @@ impl HomeView {
                     )
                     .child(
                         div()
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .bg(theme::surface_alt())
-                            .border_1()
-                            .border_color(theme::border())
-                            .text_xs()
-                            .text_color(theme::ink_muted())
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(self.render_appearance_switch(cx))
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(theme::surface_alt())
+                                    .border_1()
+                                    .border_color(theme::border())
+                                    .text_xs()
+                                    .text_color(theme::ink_muted())
                                     .child("PDF editing on your Mac"),
+                            ),
                     ),
             )
             .child(

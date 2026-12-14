@@ -508,7 +508,7 @@ impl Render for EditorView {
                     div()
                         .px_4()
                         .py_2()
-                        .bg(gpui::rgb(0xffe9e7))
+                        .bg(crate::theme::danger_soft())
                         .text_color(crate::theme::danger())
                         .child(error),
                 )
