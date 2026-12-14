@@ -2,10 +2,10 @@
 //! Public API is the contract the UI codes against. Signatures are fixed by the orchestrator;
 //! lane CORE implements bodies and may add private helpers/modules freely.
 
-pub mod model;
-pub mod document;
-pub mod ops;
 pub mod convert;
+pub mod document;
+pub mod model;
+pub mod ops;
 
 pub use document::PdfDocument;
 pub use model::*;

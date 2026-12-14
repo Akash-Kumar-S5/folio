@@ -44,11 +44,36 @@ pub struct Color {
 }
 
 impl Color {
-    pub const BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 };
-    pub const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 };
-    pub const YELLOW: Color = Color { r: 255, g: 230, b: 0, a: 110 };
-    pub const RED: Color = Color { r: 220, g: 38, b: 38, a: 255 };
-    pub const BLUE: Color = Color { r: 37, g: 99, b: 235, a: 255 };
+    pub const BLACK: Color = Color {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
+    pub const WHITE: Color = Color {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+    };
+    pub const YELLOW: Color = Color {
+        r: 255,
+        g: 230,
+        b: 0,
+        a: 110,
+    };
+    pub const RED: Color = Color {
+        r: 220,
+        g: 38,
+        b: 38,
+        a: 255,
+    };
+    pub const BLUE: Color = Color {
+        r: 37,
+        g: 99,
+        b: 235,
+        a: 255,
+    };
     pub fn rgb(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b, a: 255 }
     }
@@ -73,19 +98,69 @@ pub enum FieldKind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Annotation {
     /// New text box. Also used for "edit existing text" (Whiteout over the old run + Text on top).
-    Text { page: usize, rect: PdfRect, text: String, font_size: f32, color: Color, font: FontFamily, bold: bool, italic: bool },
+    Text {
+        page: usize,
+        rect: PdfRect,
+        text: String,
+        font_size: f32,
+        color: Color,
+        font: FontFamily,
+        bold: bool,
+        italic: bool,
+    },
     /// Opaque rectangle that hides what is under it.
-    Whiteout { page: usize, rect: PdfRect, color: Color },
-    Highlight { page: usize, rect: PdfRect, color: Color },
-    Rect { page: usize, rect: PdfRect, stroke: Color, fill: Option<Color>, width: f32 },
-    Ellipse { page: usize, rect: PdfRect, stroke: Color, fill: Option<Color>, width: f32 },
-    Line { page: usize, from: (f32, f32), to: (f32, f32), color: Color, width: f32 },
+    Whiteout {
+        page: usize,
+        rect: PdfRect,
+        color: Color,
+    },
+    Highlight {
+        page: usize,
+        rect: PdfRect,
+        color: Color,
+    },
+    Rect {
+        page: usize,
+        rect: PdfRect,
+        stroke: Color,
+        fill: Option<Color>,
+        width: f32,
+    },
+    Ellipse {
+        page: usize,
+        rect: PdfRect,
+        stroke: Color,
+        fill: Option<Color>,
+        width: f32,
+    },
+    Line {
+        page: usize,
+        from: (f32, f32),
+        to: (f32, f32),
+        color: Color,
+        width: f32,
+    },
     /// Freehand drawing. A drawn signature is an Ink inside its bounding rect.
-    Ink { page: usize, strokes: Vec<Vec<(f32, f32)>>, color: Color, width: f32 },
+    Ink {
+        page: usize,
+        strokes: Vec<Vec<(f32, f32)>>,
+        color: Color,
+        width: f32,
+    },
     /// Raster image (PNG or JPEG bytes) stretched to rect. Used for image/typed signatures.
-    Image { page: usize, rect: PdfRect, bytes: Vec<u8> },
+    Image {
+        page: usize,
+        rect: PdfRect,
+        bytes: Vec<u8>,
+    },
     /// Fillable AcroForm field created by the user ("create your own PDF forms").
-    FormField { page: usize, rect: PdfRect, kind: FieldKind, name: String, value: String },
+    FormField {
+        page: usize,
+        rect: PdfRect,
+        kind: FieldKind,
+        name: String,
+        value: String,
+    },
 }
 
 impl Annotation {
@@ -135,7 +210,13 @@ pub struct WatermarkSpec {
 
 impl Default for WatermarkSpec {
     fn default() -> Self {
-        Self { text: "CONFIDENTIAL".into(), font_size: 64.0, opacity: 0.2, angle_deg: 45.0, color: Color::RED }
+        Self {
+            text: "CONFIDENTIAL".into(),
+            font_size: 64.0,
+            opacity: 0.2,
+            angle_deg: 45.0,
+            color: Color::RED,
+        }
     }
 }
 

@@ -1,0 +1,424 @@
+use super::{EditorView, Tool};
+use crate::{app::Navigate, theme};
+use folio_core::{Annotation, Color};
+use gpui::{
+    Context, InteractiveElement, IntoElement, ParentElement, PromptLevel,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+};
+use gpui_component::{
+    Disableable, Sizable,
+    button::{Button, ButtonVariants},
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+pub(super) fn with_temporary_pdf<T>(
+    f: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    with_temporary_pdf_in(&std::env::temp_dir(), f)
+}
+
+fn with_temporary_pdf_in<T>(
+    parent: &Path,
+    f: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = parent.join(format!(
+        ".folio-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("Could not create temporary directory: {e}"))?;
+    let path = dir.join("document.pdf");
+    let result = f(&path);
+    let cleanup = if path.exists() {
+        std::fs::remove_file(&path)
+    } else {
+        Ok(())
+    }
+    .and_then(|_| std::fs::remove_dir(&dir));
+    match (result, cleanup) {
+        (_, Err(e)) => Err(format!(
+            "Could not remove temporary PDF in {}: {e}",
+            dir.display()
+        )),
+        (result, Ok(())) => result,
+    }
+}
+
+impl EditorView {
+    pub(super) fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let name = self
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let enabled = self.document.is_some();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .bg(theme::surface())
+            .child(
+                div()
+                    .h(px(48.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("home")
+                            .label("Home")
+                            .ghost()
+                            .on_click(cx.listener(|this, _, window, cx| this.home(window, cx))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .px_2()
+                            .child(format!("{name}{}", if self.dirty { " •" } else { "" })),
+                    )
+                    .child(
+                        Button::new("minus")
+                            .label("−")
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.zoom = (this.zoom - 0.1).max(0.25);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w(px(52.))
+                            .text_center()
+                            .child(format!("{:.0}%", self.zoom * 100.)),
+                    )
+                    .child(Button::new("plus").label("+").ghost().on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.zoom = (this.zoom + 0.1).min(3.0);
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        Button::new("fit")
+                            .label("Fit")
+                            .ghost()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(size) = this
+                                    .document
+                                    .as_ref()
+                                    .and_then(|d| d.page_size(this.page).ok())
+                                {
+                                    let viewport = window.viewport_size();
+                                    let width =
+                                        (f32::from(viewport.width) - 228.).max(1.) / size.width;
+                                    let height =
+                                        (f32::from(viewport.height) - 180.).max(1.) / size.height;
+                                    this.zoom = width.min(height).clamp(0.25, 3.0);
+                                }
+
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("undo")
+                            .label("Undo")
+                            .ghost()
+                            .disabled(self.undo.is_empty())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.undo();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("redo")
+                            .label("Redo")
+                            .ghost()
+                            .disabled(self.redo.is_empty())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.redo();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("save")
+                            .label("Save")
+                            .primary()
+                            .disabled(!enabled)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.save_to(this.path.clone(), cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("save-as")
+                            .label("Save As")
+                            .ghost()
+                            .disabled(!enabled)
+                            .on_click(cx.listener(|this, _, window, cx| this.save_as(window, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("modes")
+                    .overflow_x_scroll()
+                    .flex()
+                    .gap_1()
+                    .px_2()
+                    .pb_2()
+                    .children(Tool::ALL.into_iter().map(|tool| {
+                        Button::new(tool.label())
+                            .label(tool.label())
+                            .small()
+                            .disabled(!enabled)
+                            .when(self.tool == tool, |b| b.primary())
+                            .when(self.tool != tool, |b| b.ghost())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if tool == Tool::Image {
+                                    this.pick_image(window, cx);
+                                } else if tool == Tool::Sign {
+                                    this.open_signature(window, cx);
+                                } else {
+                                    this.tool = tool;
+                                    this.selected = None;
+                                    cx.notify();
+                                }
+                            }))
+                    })),
+            )
+    }
+
+    pub(super) fn properties(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .h(px(38.))
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(theme::surface_alt())
+            .child("Colour")
+            .children(
+                [
+                    (Color::BLACK, "Black"),
+                    (Color::BLUE, "Blue"),
+                    (Color::RED, "Red"),
+                    (Color::YELLOW, "Yellow"),
+                ]
+                .into_iter()
+                .map(|(color, label)| {
+                    Button::new(label)
+                        .label(label)
+                        .small()
+                        .ghost()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.color = color;
+                            if let Some(i) = this.selected {
+                                this.checkpoint();
+                                super::state::set_color(&mut this.annotations[i], color);
+                            }
+                            cx.notify();
+                        }))
+                }),
+            )
+            .child(
+                Button::new("font-down")
+                    .label("A−")
+                    .small()
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| this.adjust_font(-1., cx))),
+            )
+            .child(format!("{:.0} pt", self.font_size))
+            .child(
+                Button::new("font-up")
+                    .label("A+")
+                    .small()
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| this.adjust_font(1., cx))),
+            )
+            .child(
+                Button::new("stroke-down")
+                    .label("Stroke −")
+                    .small()
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| this.adjust_stroke(-0.5, cx))),
+            )
+            .child(format!("{:.1}", self.stroke_width))
+            .child(
+                Button::new("stroke-up")
+                    .label("+")
+                    .small()
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| this.adjust_stroke(0.5, cx))),
+            )
+    }
+
+    fn adjust_font(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.font_size = (self.font_size + delta).clamp(4., 144.);
+        if let Some(i) = self.selected {
+            if matches!(self.annotations[i], Annotation::Text { .. }) {
+                self.checkpoint();
+                if let Annotation::Text { font_size, .. } = &mut self.annotations[i] {
+                    *font_size = self.font_size;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn adjust_stroke(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.stroke_width = (self.stroke_width + delta).clamp(0.5, 20.);
+        if let Some(i) = self.selected {
+            if matches!(
+                self.annotations[i],
+                Annotation::Rect { .. }
+                    | Annotation::Ellipse { .. }
+                    | Annotation::Line { .. }
+                    | Annotation::Ink { .. }
+            ) {
+                self.checkpoint();
+                match &mut self.annotations[i] {
+                    Annotation::Rect { width, .. }
+                    | Annotation::Ellipse { width, .. }
+                    | Annotation::Line { width, .. }
+                    | Annotation::Ink { width, .. } => *width = self.stroke_width,
+                    _ => {}
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dirty
+            && self.text_edit.is_none()
+            && self.signature.is_none()
+            && self.pending_signature.is_none()
+        {
+            let _ = self
+                .app
+                .update(cx, |app, cx| app.navigate(Navigate::Home, window, cx));
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Discard unsaved changes?",
+            Some("Your edits will be lost."),
+            &["Discard", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if matches!(answer.await, Ok(0)) {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let _ = this
+                        .app
+                        .update(cx, |app, cx| app.navigate(Navigate::Home, window, cx));
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.document.is_none() {
+            return;
+        }
+        let name = self.path.file_stem().unwrap_or_default().to_string_lossy();
+        let suggested = format!("{name}-edited.pdf");
+        let parent = self.path.parent().unwrap_or(std::path::Path::new("."));
+        let answer = cx.prompt_for_new_path(parent, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| match answer.await {
+            Ok(Ok(Some(path))) => {
+                let _ = this.update_in(cx, |this, _, cx| this.save_to(path, cx));
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.error = Some(format!("Save dialog failed: {e}"));
+                    cx.notify();
+                });
+            }
+            Err(e) => {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.error = Some(format!("Save dialog failed: {e}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.text_edit.is_some() {
+            self.error = Some("Finish or cancel text editing before saving.".into());
+            cx.notify();
+            return;
+        }
+        if self
+            .annotations
+            .iter()
+            .any(|a| matches!(a, Annotation::Image { .. }))
+        {
+            self.error = Some(
+                "Images cannot yet be saved by the PDF engine. Your edits are still open.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(document) = self.document.as_ref() else {
+            return;
+        };
+        // Stage through a separate PDF so saving twice cannot duplicate pending annotations.
+        let result = with_temporary_pdf(|temp| {
+            document.save(temp).map_err(|e| e.to_string())?;
+            let mut copy = folio_core::PdfDocument::open(temp).map_err(|e| e.to_string())?;
+            copy.apply_annotations(&self.annotations)
+                .map_err(|e| e.to_string())?;
+            let parent = path.parent().unwrap_or(Path::new("."));
+            with_temporary_pdf_in(parent, |output| {
+                use std::os::unix::fs::PermissionsExt;
+                copy.save(output).map_err(|e| e.to_string())?;
+                let permissions = match std::fs::metadata(&path) {
+                    Ok(metadata) => metadata.permissions(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::Permissions::from_mode(0o600)
+                    }
+                    Err(e) => return Err(e.to_string()),
+                };
+                std::fs::set_permissions(output, permissions).map_err(|e| e.to_string())?;
+                std::fs::rename(output, &path).map_err(|e| e.to_string())
+            })
+        });
+        match result {
+            Ok(()) => {
+                self.path = path;
+                self.dirty = false;
+                self.error = None;
+            }
+            Err(error) => self.error = Some(format!("Could not save PDF: {error}")),
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temporary_pdf_is_removed() {
+        let mut saved_path = None;
+        with_temporary_pdf(|path| {
+            std::fs::write(path, b"example").map_err(|e| e.to_string())?;
+            saved_path = Some(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert!(!saved_path.unwrap().exists());
+    }
+}
