@@ -275,7 +275,6 @@ fn descendant_font<'a>(
 
 /// Everything needed to turn show-string bytes into Unicode and advances.
 pub(super) struct FontDecoder<'a> {
-    pub kind: FontKind,
     encoding: Option<lopdf::Encoding<'a>>,
     two_byte: bool,
     widths: std::collections::HashMap<u32, f32>,
@@ -346,7 +345,6 @@ impl<'a> FontDecoder<'a> {
             0.001
         };
         Self {
-            kind,
             encoding,
             two_byte,
             widths,
@@ -382,6 +380,42 @@ impl<'a> FontDecoder<'a> {
             .copied()
             .unwrap_or(self.default_width)
             * self.scale
+    }
+
+    /// Advance (per unit font size) for every character the font has a known
+    /// width for, found by decoding each code in its width table.
+    pub(super) fn char_widths(&self) -> std::collections::HashMap<char, f32> {
+        let mut out = std::collections::HashMap::new();
+        for (code, _) in &self.widths {
+            let bytes = if self.two_byte {
+                vec![(code >> 8) as u8, *code as u8]
+            } else if *code <= 0xFF {
+                vec![*code as u8]
+            } else {
+                continue;
+            };
+            let text = self.decode(&bytes);
+            let mut chars = text.chars();
+            if let (Some(character), None) = (chars.next(), chars.next()) {
+                out.entry(character).or_insert_with(|| self.advance(*code));
+            }
+        }
+        out
+    }
+
+    /// Advance used for characters with no known width.
+    pub(super) fn fallback_advance(&self) -> f32 {
+        let known: Vec<f32> = self.widths.values().copied().filter(|w| *w > 0.0).collect();
+        if known.is_empty() {
+            self.default_width.max(500.0) * self.scale
+        } else {
+            known.iter().sum::<f32>() / known.len() as f32 * self.scale
+        }
+    }
+
+    /// Bytes per character code (2 for composite fonts).
+    pub(super) fn code_len(&self) -> usize {
+        if self.two_byte { 2 } else { 1 }
     }
 
     pub(super) fn decode(&self, bytes: &[u8]) -> String {

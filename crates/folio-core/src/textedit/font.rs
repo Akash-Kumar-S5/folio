@@ -49,7 +49,7 @@ pub(super) fn installed_font(font: &SpanFont, exact_only: bool) -> Option<(Strin
         } else if font.serif {
             &["Times New Roman", "Georgia", "Times-Roman"]
         } else {
-            &["Helvetica", "Arial"]
+            &["Helvetica Neue", "Arial", "Helvetica"]
         };
         for fallback in fallbacks {
             names.push(if style.is_empty() {
@@ -64,28 +64,35 @@ pub(super) fn installed_font(font: &SpanFont, exact_only: bool) -> Option<(Strin
     for name in names {
         let cf_name = CFString::from_str(&name);
         let descriptor = unsafe { CTFontDescriptor::with_name_and_size(&cf_name, 12.0) };
-        let url_value = unsafe { descriptor.attribute(kCTFontURLAttribute) }?;
-        let url = url_value.downcast_ref::<CFURL>()?;
-        let path = url
-            .file_system_path(CFURLPathStyle::CFURLPOSIXPathStyle)?
-            .to_string();
+        let Some(url_value) = (unsafe { descriptor.attribute(kCTFontURLAttribute) }) else {
+            continue;
+        };
+        let Some(url) = url_value.downcast_ref::<CFURL>() else {
+            continue;
+        };
+        let Some(path) = url.file_system_path(CFURLPathStyle::CFURLPOSIXPathStyle) else {
+            continue;
+        };
+        let path = path.to_string();
         let extension = std::path::Path::new(&path)
             .extension()
             .and_then(|extension| extension.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if extension != "ttf" && extension != "otf" && extension != "ttc" {
-            continue;
-        }
         let ps_name = unsafe { descriptor.attribute(kCTFontNameAttribute) }
             .and_then(|value| value.downcast_ref::<CFString>().map(ToString::to_string))
             .unwrap_or(name);
-        let bytes = if extension == "ttc" {
-            coretext_font_data(&ps_name)?
+        let bytes = if extension == "ttf" || extension == "otf" {
+            std::fs::read(&path).ok()
         } else {
-            std::fs::read(&path).ok()?
+            // CoreText fonts may be installed as dfont, TTC, or an opaque
+            // collection resource. Ask CoreText for the selected face's SFNT
+            // tables instead of rejecting the face by its container suffix.
+            coretext_font_data(&ps_name)
         };
-        return Some((ps_name, bytes));
+        if let Some(bytes) = bytes {
+            return Some((ps_name, bytes));
+        }
     }
     None
 }
@@ -405,4 +412,40 @@ pub(super) fn expand_simple_true_type_font(
         FolioError::Other(format!("could not save expanded TrueType font: {error}"))
     })?;
     Ok(output)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coretext_resolves_helvetica_neue_style_faces_and_replacement_glyphs() {
+        let mut replacement = (0x20u8..=0x7e).map(char::from).collect::<String>();
+        replacement.push_str("‘’“”–—€");
+        for (base_font, family, bold, italic) in [
+            ("AAAAAF+HelveticaNeue-Bold", "Helvetica Neue", true, false),
+            ("AAAAAH+HelveticaNeue-Italic", "Helvetica Neue", false, true),
+        ] {
+            let span_font = SpanFont {
+                resource: String::new(),
+                base_font: base_font.to_owned(),
+                family: family.to_owned(),
+                bold,
+                italic,
+                monospace: false,
+                serif: false,
+                kind: FontKind::TrueType,
+                embedded: true,
+                subset: true,
+            };
+            let (postscript_name, full_font) = installed_font(&span_font, true)
+                .unwrap_or_else(|| panic!("CoreText did not resolve {base_font}"));
+            assert!(
+                replacement
+                    .chars()
+                    .all(|character| harumi::font_covers_char(&full_font, character)),
+                "{postscript_name} is missing a replacement glyph"
+            );
+        }
+    }
 }

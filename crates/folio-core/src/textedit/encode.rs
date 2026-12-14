@@ -121,3 +121,42 @@ pub(super) fn simple_font_code_for_pdf(
         "custom glyph code for {character:?} was not found"
     )))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printable_ascii_and_mac_roman_punctuation_codes_do_not_collide() {
+        let mut seen = std::collections::HashMap::new();
+        for character in (0x20u8..=0x7e)
+            .map(char::from)
+            .chain(['‘', '’', '“', '”', '–', '—'])
+        {
+            let code = simple_font_code(character).unwrap();
+            assert_eq!(seen.insert(code, character), None, "code {code:#04x}");
+        }
+        assert_eq!(simple_font_code('€'), None);
+        assert_eq!(glyph_name_for_character('€'), Some("Euro"));
+    }
+
+    #[test]
+    fn euro_difference_is_assigned_to_its_allocated_code() {
+        use lopdf::{Dictionary, Object};
+
+        let mut font = Dictionary::new();
+        font.set("Encoding", Object::Name(b"MacRomanEncoding".to_vec()));
+        append_encoding_differences(&mut font, &std::collections::HashMap::from([('€', 0x80)]))
+            .unwrap();
+
+        let encoding = font.get(b"Encoding").unwrap().as_dict().unwrap();
+        assert_eq!(
+            encoding.get(b"BaseEncoding").unwrap().as_name().unwrap(),
+            b"MacRomanEncoding"
+        );
+        let differences = encoding.get(b"Differences").unwrap().as_array().unwrap();
+        assert!(
+            matches!(differences.as_slice(), [Object::Integer(128), Object::Name(name)] if name == b"Euro")
+        );
+    }
+}

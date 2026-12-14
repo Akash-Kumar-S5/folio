@@ -232,10 +232,10 @@ pub(super) fn used_simple_font_codes(
 pub(super) const FORM_STREAM_BASE: usize = 1 << 24;
 const MAX_FORM_DEPTH: usize = 12;
 
-type Matrix = [f32; 6];
-const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+pub(super) type Matrix = [f32; 6];
+pub(super) const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
-fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
+pub(super) fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
     [
         a[0] * b[0] + a[1] * b[2],
         a[0] * b[1] + a[1] * b[3],
@@ -246,13 +246,15 @@ fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
     ]
 }
 
-fn apply(m: &Matrix, x: f32, y: f32) -> (f32, f32) {
+pub(super) fn apply(m: &Matrix, x: f32, y: f32) -> (f32, f32) {
     (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
 }
 
 /// One lexed content-stream operation; `offset` is the operator keyword's byte offset.
 #[derive(Clone, Debug)]
 pub(super) struct ContentOp {
+    /// Byte offset of the first operand (or the operator when it has none).
+    pub start: usize,
     pub offset: usize,
     pub operator: String,
     pub operands: Vec<lopdf::Object>,
@@ -278,6 +280,17 @@ pub(super) struct ShowRecord {
     /// Effective size: Tf size × vertical scale of Tm × CTM.
     pub size: f32,
     pub color: [f32; 3],
+    /// Raw show-string bytes of this op, concatenated (kerning dropped).
+    pub codes: Vec<u8>,
+    pub font_size: f32,
+    pub tm_start: Matrix,
+    pub ctm: Matrix,
+    pub char_spacing: f32,
+    pub word_spacing: f32,
+    pub horizontal_scale: f32,
+    pub rise: f32,
+    /// Byte range of the whole operation (operands + operator).
+    pub op_range: std::ops::Range<usize>,
 }
 
 #[derive(Clone)]
@@ -313,6 +326,10 @@ impl GState {
 
 pub(super) struct PageText<'a> {
     pub records: Vec<ShowRecord>,
+    /// CTM in effect after the last content stream.
+    pub final_ctm: Matrix,
+    /// Decoders parallel to `fonts`.
+    pub decoders: Vec<FontDecoder<'a>>,
     /// Fonts referenced by `ShowRecord::font_id`.
     pub fonts: Vec<&'a lopdf::Dictionary>,
 }
@@ -365,6 +382,8 @@ pub(super) fn interpret_page<'a>(
     }
     PageText {
         records: interpreter.records,
+        final_ctm: interpreter.gs.ctm,
+        decoders: interpreter.decoders,
         fonts: interpreter.fonts,
     }
 }
@@ -525,13 +544,13 @@ impl<'a> Interpreter<'a> {
                 "T*" => self.next_line(0.0, -self.gs.leading),
                 "Tj" => {
                     if let Some(lopdf::Object::String(bytes, _)) = operands.first() {
-                        self.show(source, op.offset, &[ShowItem::Bytes(bytes)]);
+                        self.show(source, op, &[ShowItem::Bytes(bytes)]);
                     }
                 }
                 "'" => {
                     self.next_line(0.0, -self.gs.leading);
                     if let Some(lopdf::Object::String(bytes, _)) = operands.last() {
-                        self.show(source, op.offset, &[ShowItem::Bytes(bytes)]);
+                        self.show(source, op, &[ShowItem::Bytes(bytes)]);
                     }
                 }
                 "\"" => {
@@ -541,7 +560,7 @@ impl<'a> Interpreter<'a> {
                     }
                     self.next_line(0.0, -self.gs.leading);
                     if let Some(lopdf::Object::String(bytes, _)) = operands.last() {
-                        self.show(source, op.offset, &[ShowItem::Bytes(bytes)]);
+                        self.show(source, op, &[ShowItem::Bytes(bytes)]);
                     }
                 }
                 "TJ" => {
@@ -557,7 +576,7 @@ impl<'a> Interpreter<'a> {
                                     .map(ShowItem::Adjust),
                             })
                             .collect();
-                        self.show(source, op.offset, &items);
+                        self.show(source, op, &items);
                     }
                 }
                 "Do" => {
@@ -590,7 +609,10 @@ impl<'a> Interpreter<'a> {
         self.tm = self.tlm;
     }
 
-    fn show(&mut self, source: ShowSource, offset: usize, items: &[ShowItem<'_>]) {
+    fn show(&mut self, source: ShowSource, op: &ContentOp, items: &[ShowItem<'_>]) {
+        let offset = op.offset;
+        let tm_start = self.tm;
+        let mut codes = Vec::new();
         let Some(font_id) = self.gs.font else {
             return;
         };
@@ -603,6 +625,7 @@ impl<'a> Interpreter<'a> {
         for item in items {
             match item {
                 ShowItem::Bytes(bytes) => {
+                    codes.extend_from_slice(bytes);
                     let decoder = &self.decoders[font_id];
                     text.push_str(&decoder.decode(bytes));
                     let mut advance = 0.0;
@@ -637,6 +660,15 @@ impl<'a> Interpreter<'a> {
             end,
             size,
             color: self.gs.fill,
+            codes,
+            font_size,
+            tm_start,
+            ctm: self.gs.ctm,
+            char_spacing: self.gs.char_spacing,
+            word_spacing: self.gs.word_spacing,
+            horizontal_scale: th,
+            rise: self.gs.rise,
+            op_range: op.start..op.offset + op.operator.len(),
         });
     }
 
@@ -706,12 +738,17 @@ enum ShowItem<'b> {
 /// Lex a content stream into operations, keeping each operator's byte offset.
 pub(super) fn lex_content(data: &[u8]) -> Vec<ContentOp> {
     let mut ops = Vec::new();
+    let mut operand_start = None::<usize>;
     let mut operands = Vec::new();
     let mut index = 0;
     while index < data.len() {
         skip_space_and_comments(data, &mut index);
         if index >= data.len() {
             break;
+        }
+        let token_start = index;
+        if operands.is_empty() {
+            operand_start = None;
         }
         let byte = data[index];
         if is_regular(byte) && !is_number_start(data, index) {
@@ -721,7 +758,10 @@ pub(super) fn lex_content(data: &[u8]) -> Vec<ContentOp> {
             }
             let word = String::from_utf8_lossy(&data[start..index]).into_owned();
             match word.as_str() {
-                "true" => operands.push(lopdf::Object::Boolean(true)),
+                "true" => {
+                    operand_start.get_or_insert(token_start);
+                    operands.push(lopdf::Object::Boolean(true))
+                }
                 "false" => operands.push(lopdf::Object::Boolean(false)),
                 "null" => operands.push(lopdf::Object::Null),
                 "BI" => {
@@ -731,6 +771,7 @@ pub(super) fn lex_content(data: &[u8]) -> Vec<ContentOp> {
                 }
                 _ => {
                     ops.push(ContentOp {
+                        start: operand_start.take().unwrap_or(start),
                         offset: start,
                         operator: word,
                         operands: std::mem::take(&mut operands),
@@ -740,7 +781,10 @@ pub(super) fn lex_content(data: &[u8]) -> Vec<ContentOp> {
             continue;
         }
         match parse_object(data, &mut index, 0) {
-            Some(object) => operands.push(object),
+            Some(object) => {
+                operand_start.get_or_insert(token_start);
+                operands.push(object)
+            }
             None => index += 1,
         }
     }
@@ -1027,7 +1071,7 @@ fn same_line(previous: &ShowRecord, next: &ShowRecord) -> bool {
 }
 
 /// Group consecutive records (in stream order) that continue one line.
-fn group_records(records: &[ShowRecord]) -> Vec<std::ops::Range<usize>> {
+pub(super) fn group_records(records: &[ShowRecord]) -> Vec<std::ops::Range<usize>> {
     let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
     for index in 0..records.len() {
         match groups.last_mut() {
@@ -1040,7 +1084,7 @@ fn group_records(records: &[ShowRecord]) -> Vec<std::ops::Range<usize>> {
     groups
 }
 
-fn group_text(records: &[ShowRecord]) -> String {
+pub(super) fn group_text(records: &[ShowRecord]) -> String {
     let mut text = String::new();
     for (index, record) in records.iter().enumerate() {
         if index > 0 {

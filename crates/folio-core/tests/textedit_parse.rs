@@ -783,3 +783,39 @@ fn quote_operators_and_tstar_advance_lines() {
         spans.iter().map(|s| &s.text).collect::<Vec<_>>()
     );
 }
+
+// ------------------------------------------------------- WinAnsi hyphen
+
+#[test]
+fn winansi_edit_keeps_ascii_hyphen_as_0x2d() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/fonts/std14-helvetica.pdf");
+    let mut doc = PdfDocument::open(&path).unwrap();
+    let spans = doc.text_spans(0).unwrap();
+    let id = span_with(&spans, "Standard-14 Helvetica Heading")
+        .id
+        .clone();
+    doc.edit_span(&id, "Standard-14 He").unwrap();
+    // PDFKit must read a real hyphen, not U+00AD.
+    let text = doc.page_text(0).unwrap();
+    assert!(text.contains("Standard-14 He"), "{text:?}");
+    assert!(!text.contains('\u{00AD}'), "soft hyphen leaked: {text:?}");
+    // And the content stream carries 0x2D for the F1 strings.
+    let out = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp/textedit_parse/std14_hyphen.pdf");
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    doc.save(&out).unwrap();
+    let pdf = Document::load(&out).unwrap();
+    let page_id = *pdf.get_pages().values().next().unwrap();
+    let content = pdf.get_page_content(page_id);
+    let ops = lopdf::content::Content::decode(&content)
+        .unwrap()
+        .operations;
+    let shown: Vec<u8> = ops
+        .iter()
+        .filter(|op| op.operator == "Tj")
+        .filter_map(|op| op.operands.first()?.as_str().ok().map(<[u8]>::to_vec))
+        .flatten()
+        .collect();
+    assert!(!shown.contains(&0xAD), "0xAD written for '-'");
+}

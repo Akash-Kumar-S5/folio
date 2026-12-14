@@ -4,7 +4,7 @@
 //! content operators that exercise layout in production are covered.
 
 use folio_core::PdfDocument;
-use lopdf::{dictionary, Document, Object, Stream};
+use lopdf::{Document, Object, Stream, dictionary};
 use std::{fs, path::PathBuf};
 
 fn font_pdfs() -> Vec<PathBuf> {
@@ -59,10 +59,7 @@ fn fixture(content: &str, bold: bool) -> (PdfDocument, PathBuf) {
     if bold {
         fonts.set("F2", bold_id);
     }
-    let content_id = pdf.add_object(Stream::new(
-        dictionary! {},
-        content.as_bytes().to_vec(),
-    ));
+    let content_id = pdf.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
     let page_id = pdf.add_object(dictionary! {
         "Type" => "Page",
         "Parent" => pages_id,
@@ -79,14 +76,14 @@ fn fixture(content: &str, bold: bool) -> (PdfDocument, PathBuf) {
     let catalog_id = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
     pdf.trailer.set("Root", catalog_id);
     let serial = NEXT_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("folio-layout-{}-{serial}.pdf", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("folio-layout-{}-{serial}.pdf", std::process::id()));
     pdf.save(&path).expect("write lopdf layout fixture");
     let document = PdfDocument::open(&path).expect("open lopdf layout fixture");
     (document, path)
 }
 
-static NEXT_FIXTURE: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static NEXT_FIXTURE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn find_span(document: &PdfDocument, text: &str) -> folio_core::textedit::TextSpan {
     document
@@ -129,6 +126,20 @@ fn corpus_exercises_longer_and_shorter_replacements_with_stable_origin() {
             edited.rect.x
         );
     }
+}
+
+#[test]
+fn shorter_replacement_keeps_the_original_left_origin() {
+    let source = "BT /F1 12 Tf 1 0 0 1 30 220 Tm (MMMMMMMM) Tj ET";
+    let (mut document, path) = fixture(source, false);
+    let original = find_span(&document, "MMMMMMMM");
+    let original_x = original.rect.x;
+    document
+        .edit_span(&original.id, "M")
+        .expect("shorten fixture line");
+    let edited = find_span(&document, "M");
+    assert!((edited.rect.x - original_x).abs() <= 1.5);
+    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -196,21 +207,28 @@ fn centred_and_right_aligned_lines_keep_their_alignment_anchor() {
         (150.0 - original_width / 2.0, "centre"),
         (260.0 - original_width, "right"),
     ] {
-        let source = format!(
-            "BT /F1 12 Tf 1 0 0 1 {x} 220 Tm (IIII) Tj ET"
-        );
+        let source = format!("BT /F1 12 Tf 1 0 0 1 {x} 220 Tm (IIII) Tj ET");
         let (mut document, path) = fixture(&source, false);
         let original = find_span(&document, "IIII");
         let old_center = original.rect.x + original.rect.w / 2.0;
         let old_right = original.rect.x + original.rect.w;
-        document.edit_span(&original.id, "MMMMMMMM").expect("edit aligned line");
+        document
+            .edit_span(&original.id, "MMMMMMMM")
+            .expect("edit aligned line");
         let edited = find_span(&document, "MMMMMMMM");
         let moved = if alignment == "centre" {
             (edited.rect.x + edited.rect.w / 2.0 - old_center).abs()
         } else {
             (edited.rect.x + edited.rect.w - old_right).abs()
         };
-        assert!(moved <= 1.5, "{alignment} anchor moved by {moved:.2}pt");
+        assert!(
+            moved <= 1.5,
+            "{alignment} anchor moved by {moved:.2}pt (old x/w={}, {}; new x/w={}, {})",
+            original.rect.x,
+            original.rect.w,
+            edited.rect.x,
+            edited.rect.w
+        );
         let _ = fs::remove_file(path);
     }
 }
@@ -225,14 +243,42 @@ fn unchanged_tj_text_and_its_layout_survive_an_edit() {
     let keep = find_span(&document, "KEEP ME");
     let before = (keep.rect.x, keep.rect.y, keep.rect.w, keep.rect.h);
     let target = find_span(&document, "replace");
-    document.edit_span(&target.id, "updated").expect("edit first line");
+    document
+        .edit_span(&target.id, "updated")
+        .expect("edit first line");
     let unchanged = find_span(&document, "KEEP ME");
     assert_eq!(
-        (unchanged.rect.x, unchanged.rect.y, unchanged.rect.w, unchanged.rect.h),
+        (
+            unchanged.rect.x,
+            unchanged.rect.y,
+            unchanged.rect.w,
+            unchanged.rect.h
+        ),
         before,
         "untouched TJ text changed its placement or extent"
     );
+    let edited_path = path.with_extension("edited.pdf");
+    document.save(&edited_path).expect("save edited fixture");
+    let saved = Document::load(&edited_path).expect("reload edited fixture");
+    let page_id = *saved.get_pages().values().next().expect("fixture page");
+    let content = lopdf::content::Content::decode(&saved.get_page_content(page_id))
+        .expect("decode edited content");
+    let untouched_array = content.operations.iter().find_map(|operation| {
+        if operation.operator != "TJ" {
+            return None;
+        }
+        operation
+            .operands
+            .first()
+            .and_then(|operand| operand.as_array().ok())
+    });
+    let items = untouched_array.expect("untouched TJ array should remain");
+    assert_eq!(items.len(), 3, "untouched TJ array elements were changed");
+    assert_eq!(items[0].as_str().expect("first TJ string"), b"KEEP");
+    assert_eq!(items[1].as_i64().expect("kerning adjustment"), -80);
+    assert_eq!(items[2].as_str().expect("last TJ string"), b" ME");
     let _ = fs::remove_file(path);
+    let _ = fs::remove_file(edited_path);
 }
 
 #[test]
@@ -240,7 +286,9 @@ fn span_across_multiple_tj_and_tj_array_shows_edits_as_one_run() {
     let source = "BT /F1 12 Tf 1 0 0 1 30 220 Tm (split) Tj [( span) -20 ( here)] TJ ET";
     let (mut document, path) = fixture(source, false);
     let span = find_span(&document, "split span here");
-    document.edit_span(&span.id, "joined text").expect("edit multi-op span");
+    document
+        .edit_span(&span.id, "joined text")
+        .expect("edit multi-op span");
     let edited = document
         .text_spans(0)
         .expect("extract edited spans")
@@ -253,31 +301,63 @@ fn span_across_multiple_tj_and_tj_array_shows_edits_as_one_run() {
 
 #[test]
 fn editing_regular_text_leaves_bold_word_inside_the_line_intact() {
-    let source = "BT /F1 12 Tf 1 0 0 1 30 220 Tm (left ) Tj /F2 12 Tf (BOLD) Tj /F1 12 Tf ( right) Tj ET";
+    let source =
+        "BT /F1 12 Tf 1 0 0 1 30 220 Tm (left ) Tj /F2 12 Tf (BOLD) Tj /F1 12 Tf ( right) Tj ET";
     let (mut document, path) = fixture(source, true);
     let regular = find_span(&document, "left");
-    document.edit_span(&regular.id, "beginning").expect("edit regular run");
+    document
+        .edit_span(&regular.id, "beginning")
+        .expect("edit regular run");
     let spans = document.text_spans(0).expect("extract mixed-font line");
     assert!(spans.iter().any(|span| span.text.trim() == "beginning"));
-    assert!(spans.iter().any(|span| span.text.trim() == "BOLD" && span.font.bold));
+    assert!(
+        spans
+            .iter()
+            .any(|span| span.text.trim() == "BOLD" && span.font.bold)
+    );
     assert!(spans.iter().any(|span| span.text.trim() == "right"));
     let _ = fs::remove_file(path);
 }
 
 #[test]
-fn existing_horizontal_text_scale_is_retained_when_width_changes() {
+fn width_change_fits_to_original_width_with_tz() {
     let scaled = "BT /F1 12 Tf 50 Tz 1 0 0 1 30 220 Tm (IIII) Tj ET";
     let unscaled = "BT /F1 12 Tf 100 Tz 1 0 0 1 30 220 Tm (MMMMMMMM) Tj ET";
     let (mut document, scaled_path) = fixture(scaled, false);
     let initial = find_span(&document, "IIII");
-    document.edit_span(&initial.id, "MMMMMMMM").expect("edit scaled text");
+    let initial_width = initial.rect.w;
+    document
+        .edit_span(&initial.id, "MMMMMMMM")
+        .expect("edit scaled text");
     let scaled_width = find_span(&document, "MMMMMMMM").rect.w;
     let (reference, reference_path) = fixture(unscaled, false);
     let unscaled_width = find_span(&reference, "MMMMMMMM").rect.w;
     assert!(
-        (scaled_width * 2.0 - unscaled_width).abs() <= 1.5,
-        "50% Tz scale was not retained: scaled={scaled_width}, full={unscaled_width}"
+        (scaled_width - initial_width).abs() <= 1.5,
+        "fit-to-width did not retain initial width: old={initial_width}, new={scaled_width}, unscaled={unscaled_width}"
+    );
+    let edited_path = scaled_path.with_extension("fit.pdf");
+    document.save(&edited_path).expect("save fitted fixture");
+    let edited_pdf = Document::load(&edited_path).expect("reload fitted fixture");
+    let page_id = *edited_pdf
+        .get_pages()
+        .values()
+        .next()
+        .expect("fixture page");
+    let fitted_content = lopdf::content::Content::decode(&edited_pdf.get_page_content(page_id))
+        .expect("decode fitted content");
+    assert!(
+        fitted_content.operations.iter().any(|operation| {
+            operation.operator == "Tz"
+                && operation
+                    .operands
+                    .first()
+                    .and_then(|value| value.as_float().ok())
+                    .is_some_and(|scale| scale < 50.0)
+        }),
+        "fit-to-width should write a narrower Tz value"
     );
     let _ = fs::remove_file(scaled_path);
     let _ = fs::remove_file(reference_path);
+    let _ = fs::remove_file(edited_path);
 }

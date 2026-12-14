@@ -356,12 +356,35 @@ impl PdfDocument {
         let edited = doc
             .save_to_bytes()
             .map_err(|error| FolioError::Other(format!("could not save edited text: {error}")))?;
+        let measured_replacement_width = doc
+            .extract_text_runs(page_number)
+            .ok()
+            .map(|runs| {
+                runs.iter()
+                    .filter(|run| run.text.trim_end() == new_text.trim())
+                    .map(|run| run.width)
+                    .sum::<f32>()
+            })
+            .filter(|width| *width > 0.0)
+            .unwrap_or(span.rect.w);
         let edited = if simple_font_expanded {
             replace_simple_font_codes(&edited, id.page, &span.font.resource, new_text)?
+        } else if outcome.font_preserved && !outcome.resubset {
+            rewrite_span_in_place(
+                &bytes,
+                &edited,
+                id.page,
+                &span,
+                new_text,
+                true,
+                measured_replacement_width,
+            )?
         } else {
             edited
         };
         let edited = repair_stream_lengths(&edited)?;
+        // std14.rs (P3): keep ASCII hyphens as 0x2D in WinAnsi simple fonts.
+        let edited = std14::fix_winansi_hyphens(&edited, &span, new_text)?;
         Ok((edited, outcome))
     }
 
@@ -440,12 +463,15 @@ mod decode;
 mod encode;
 mod font;
 mod layout;
+mod paragraph;
 mod parse;
+mod std14;
 mod write;
 
 use decode::*;
 use encode::*;
 use font::*;
 use layout::*;
+pub use paragraph::{Paragraph, ParagraphAlign, ParagraphId, ParagraphOutcome};
 use parse::*;
 use write::*;

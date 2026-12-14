@@ -209,6 +209,243 @@ pub(super) fn replace_simple_font_codes(
     Ok(output)
 }
 
+/// Copy only the replacement show operation(s) produced by harumi back into
+/// the original content stream. harumi is still useful for choosing the font
+/// codes, but saving its whole rewritten stream can coalesce unrelated TJ
+/// arrays and changes operators outside the selected span.
+pub(super) fn rewrite_span_in_place(
+    original_bytes: &[u8],
+    harumi_bytes: &[u8],
+    page_index: usize,
+    span: &TextSpan,
+    new_text: &str,
+    fit_width: bool,
+    measured_replacement_width: f32,
+) -> Result<Vec<u8>> {
+    use lopdf::{Object, content::Operation};
+
+    let mut original = lopdf::Document::load_mem(original_bytes).map_err(|error| {
+        FolioError::Other(format!("could not parse source text stream: {error}"))
+    })?;
+    let replacement = lopdf::Document::load_mem(harumi_bytes).map_err(|error| {
+        FolioError::Other(format!("could not parse replacement text stream: {error}"))
+    })?;
+    let original_page = *original
+        .get_pages()
+        .values()
+        .nth(page_index)
+        .ok_or(FolioError::PageOutOfRange(page_index))?;
+    let replacement_page = *replacement
+        .get_pages()
+        .values()
+        .nth(page_index)
+        .ok_or(FolioError::PageOutOfRange(page_index))?;
+    let original_streams = original.get_page_contents(original_page);
+    let replacement_streams = replacement.get_page_contents(replacement_page);
+    let stream_index = span.id.stream_index;
+    let original_stream_id = *original_streams
+        .get(stream_index)
+        .ok_or_else(|| FolioError::Other("selected content stream no longer exists".into()))?;
+    let original_data = original
+        .get_object(original_stream_id)
+        .and_then(Object::as_stream)
+        .map_err(|error| FolioError::Other(error.to_string()))?
+        .decompressed_content()
+        .map_err(|error| FolioError::Other(error.to_string()))?;
+    let original_ops = lopdf::content::Content::decode(&original_data).map_err(|error| {
+        FolioError::Other(format!("could not decode source text stream: {error}"))
+    })?;
+    let original_lex = lex_content(&original_data);
+    if original_lex.len() != original_ops.operations.len() {
+        return Err(FolioError::Other(
+            "content stream lexer and operator decoder disagreed".into(),
+        ));
+    }
+
+    let original_page_text = interpret_page(&original, original_page);
+    let replacement_page_text = interpret_page(&replacement, replacement_page);
+    let source_records = original_page_text
+        .records
+        .iter()
+        .filter(|record| {
+            record.source == ShowSource::Page(stream_index)
+                && record.font_resource == span.font.resource
+        })
+        .collect::<Vec<_>>();
+    let start_record_index = source_records
+        .iter()
+        .position(|record| record.offset == span.id.first_op_index)
+        .or_else(|| {
+            source_records
+                .iter()
+                .position(|record| record.text.trim_end() == span.text.trim())
+        })
+        .ok_or_else(|| FolioError::Other("could not locate selected show operation".into()))?;
+    let first_record = source_records[start_record_index];
+    let mut selected_offsets = Vec::new();
+    let mut selected_text = String::new();
+    for record in source_records.iter().skip(start_record_index) {
+        if (record.start.1 - first_record.start.1).abs() > (span.size * 0.25).max(1.5) {
+            break;
+        }
+        if !selected_text.is_empty() && record.start.0 < first_record.start.0 - 1.0 {
+            break;
+        }
+        selected_offsets.push(record.offset);
+        selected_text.push_str(&record.text);
+        if selected_text.trim_end() == span.text.trim() {
+            break;
+        }
+        if selected_text.len() >= span.text.len() + 4 {
+            break;
+        }
+    }
+    if selected_text.trim_end() != span.text.trim() {
+        return Err(FolioError::Other(format!(
+            "could not map selected text {:?} to its show operations (mapped {:?})",
+            span.text, selected_text
+        )));
+    }
+    let selected_indices = original_lex
+        .iter()
+        .enumerate()
+        .filter_map(|(index, operation)| {
+            selected_offsets
+                .contains(&operation.offset)
+                .then_some(index)
+        })
+        .collect::<Vec<_>>();
+    let first_selected = *selected_indices
+        .first()
+        .ok_or_else(|| FolioError::Other("selected show operations were not found".into()))?;
+    let selected_set = selected_indices
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
+
+    let replacement_records = replacement_page_text
+        .records
+        .iter()
+        .filter(|record| {
+            matches!(record.source, ShowSource::Page(_))
+                && record.font_resource == span.font.resource
+                && record.text.trim_end() == new_text.trim()
+        })
+        .collect::<Vec<_>>();
+    let target_record = replacement_records
+        .into_iter()
+        .min_by(|a, b| {
+            let distance = |record: &ShowRecord| {
+                (record.start.0 - first_record.start.0).powi(2)
+                    + (record.start.1 - first_record.start.1).powi(2)
+            };
+            distance(a).total_cmp(&distance(b))
+        })
+        .ok_or_else(|| {
+            let candidates = replacement_page_text
+                .records
+                .iter()
+                .map(|record| {
+                    format!(
+                        "{:?}@{:?}/{}",
+                        record.text, record.source, record.font_resource
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            FolioError::Other(format!(
+                "could not locate replacement show operation for {new_text:?} ({candidates})"
+            ))
+        })?;
+    let replacement_stream_index = match target_record.source {
+        ShowSource::Page(index) => index,
+        ShowSource::Form(_) => unreachable!("Form spans are read-only"),
+    };
+    let replacement_stream_id = *replacement_streams
+        .get(replacement_stream_index)
+        .ok_or_else(|| FolioError::Other("replacement content stream no longer exists".into()))?;
+    let replacement_data = replacement
+        .get_object(replacement_stream_id)
+        .and_then(Object::as_stream)
+        .map_err(|error| FolioError::Other(error.to_string()))?
+        .decompressed_content()
+        .map_err(|error| FolioError::Other(error.to_string()))?;
+    let replacement_ops = lopdf::content::Content::decode(&replacement_data).map_err(|error| {
+        FolioError::Other(format!("could not decode replacement text stream: {error}"))
+    })?;
+    let replacement_lex = lex_content(&replacement_data);
+    if replacement_lex.len() != replacement_ops.operations.len() {
+        return Err(FolioError::Other(
+            "replacement lexer and operator decoder disagreed".into(),
+        ));
+    }
+    let replacement_index = replacement_lex
+        .iter()
+        .position(|operation| operation.offset == target_record.offset)
+        .ok_or_else(|| FolioError::Other("replacement operator offset was not found".into()))?;
+    let replacement_op = replacement_ops.operations[replacement_index].clone();
+
+    let prior_scale = original_ops.operations[..first_selected]
+        .iter()
+        .filter(|operation| operation.operator == "Tz")
+        .filter_map(|operation| operation.operands.first())
+        .filter_map(|value| {
+            value
+                .as_float()
+                .ok()
+                .or_else(|| value.as_i64().ok().map(|number| number as f32))
+        })
+        .last()
+        .unwrap_or(100.0);
+    let horizontal = (target_record.end.1 - target_record.start.1).abs() < 1.0;
+    let adjusted_scale =
+        if fit_width && horizontal && span.rect.w > 0.0 && measured_replacement_width > 0.0 {
+            prior_scale * span.rect.w / measured_replacement_width
+        } else {
+            prior_scale
+        };
+    let should_fit = (adjusted_scale - prior_scale).abs() > 0.01;
+
+    let mut output = Vec::<Operation>::with_capacity(original_ops.operations.len() + 2);
+    for (index, operation) in original_ops.operations.into_iter().enumerate() {
+        if index == first_selected {
+            if should_fit {
+                output.push(Operation::new(
+                    "Tz",
+                    vec![Object::Real(f64::from(adjusted_scale))],
+                ));
+            }
+            output.push(replacement_op.clone());
+            if should_fit {
+                output.push(Operation::new(
+                    "Tz",
+                    vec![Object::Real(f64::from(prior_scale))],
+                ));
+            }
+        }
+        if selected_set.contains(&index) {
+            continue;
+        }
+        output.push(operation);
+    }
+    let stream = original
+        .get_object_mut(original_stream_id)
+        .and_then(Object::as_stream_mut)
+        .map_err(|error| FolioError::Other(error.to_string()))?;
+    stream.content = lopdf::content::Content { operations: output }
+        .encode()
+        .map_err(|error| {
+            FolioError::Other(format!("could not encode edited text stream: {error}"))
+        })?;
+    stream.dict.remove(b"Filter");
+    stream.dict.remove(b"DecodeParms");
+    let mut bytes = Vec::new();
+    original.save_to(&mut bytes).map_err(|error| {
+        FolioError::Other(format!("could not save edited text stream: {error}"))
+    })?;
+    Ok(bytes)
+}
+
 pub(super) fn repair_to_unicode_cmaps(pdf: &mut lopdf::Document) {
     use lopdf::Object;
 
