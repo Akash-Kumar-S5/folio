@@ -296,13 +296,20 @@ pub(super) fn expand_simple_true_type_font(
         .as_reference()
         .map_err(|error| FolioError::Other(error.to_string()))?;
     let used_codes = used_simple_font_codes(&pdf, page_id, resource)?;
+    // Codes come from the font's own /Encoding (WinAnsi, MacRoman, ...),
+    // never an assumed one.
+    let base_codes = pdf
+        .get_object(font_id)
+        .and_then(Object::as_dict)
+        .map(|font| encoding_codes(&pdf, font))
+        .map_err(|error| FolioError::Other(error.to_string()))?;
     let mut custom_codes = std::collections::HashMap::<char, u8>::new();
     let mut reserved_codes = used_codes;
     for character in new_text
         .chars()
         .filter(|character| !old_text.contains(*character))
     {
-        if simple_font_code(character).is_some() || custom_codes.contains_key(&character) {
+        if base_codes.contains_key(&character) || custom_codes.contains_key(&character) {
             continue;
         }
         let code = (0x80u8..=0xff)
@@ -369,7 +376,10 @@ pub(super) fn expand_simple_true_type_font(
         .chars()
         .filter(|character| !old_text.contains(*character))
     {
-        let code = simple_font_code(character).or_else(|| custom_codes.get(&character).copied());
+        let code = base_codes
+            .get(&character)
+            .copied()
+            .or_else(|| custom_codes.get(&character).copied());
         if let Some(code) = code {
             additions.push((code, character));
             first = first.min(code);

@@ -235,64 +235,170 @@ func parseToUnicodeCMap(_ data: Data) -> (map: [UInt32: String], twoByte: Bool) 
         return ([:], false)
     }
     var map: [UInt32: String] = [:]
-    var twoByte = text.contains("<0000> <FFFF>") || text.contains("<0000><FFFF>")
-    let lines = text.components(separatedBy: .newlines)
-    var inBfChar = false
-    var inBfRange = false
+    var twoByte = false
 
-    func parseHex(_ tok: String) -> UInt32? {
-        let s = tok.trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
-        return UInt32(s, radix: 16)
-    }
-    func decodeUtf16Hex(_ tok: String) -> String {
-        let s = tok.trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+    func decodeUtf16Hex(_ hexRaw: String) -> String {
+        let s = hexRaw
+        if s.isEmpty { return "" }
         if s.count <= 4, let v = UInt32(s, radix: 16), let sc = UnicodeScalar(v) {
             return String(sc)
         }
         var units: [UInt16] = []
         var idx = s.startIndex
         while idx < s.endIndex {
-            let next = s.index(idx, offsetBy: min(4, s.distance(from: idx, to: s.endIndex)))
-            if let u = UInt16(s[idx..<next], radix: 16) { units.append(u) }
+            let step = min(4, s.distance(from: idx, to: s.endIndex))
+            let next = s.index(idx, offsetBy: step)
+            if let u = UInt16(s[idx..<next], radix: 16) {
+                units.append(u)
+            }
             idx = next
         }
         return String(utf16CodeUnits: units, count: units.count)
     }
 
-    for raw in lines {
-        let line = raw.trimmingCharacters(in: .whitespaces)
-        if line.hasSuffix("beginbfchar") { inBfChar = true; continue }
-        if line == "endbfchar" { inBfChar = false; continue }
-        if line.hasSuffix("beginbfrange") { inBfRange = true; continue }
-        if line == "endbfrange" { inBfRange = false; continue }
+    func incrementHex(_ hexRaw: String, by delta: UInt32) -> String {
+        if hexRaw.count <= 4, let v = UInt32(hexRaw, radix: 16) {
+            return String(format: "%0\(max(2, hexRaw.count))X", v &+ delta)
+        }
+        // Increment the last 16-bit code unit for multi-codepoint targets
+        let splitIdx = hexRaw.index(hexRaw.endIndex, offsetBy: -4)
+        let prefix = String(hexRaw[..<splitIdx])
+        let tail = String(hexRaw[splitIdx...])
+        if let v = UInt32(tail, radix: 16) {
+            return prefix + String(format: "%04X", (v &+ delta) & 0xFFFF)
+        }
+        return hexRaw
+    }
 
-        let parts = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        if inBfChar && parts.count >= 2 {
-            let kHex = parts[0].trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
-            if kHex.count == 4 { twoByte = true }
-            if let code = parseHex(parts[0]) {
-                map[code] = decodeUtf16Hex(parts[1])
+    // Tokenize CMap into <hex>, [, ], or identifier tokens regardless of whitespace.
+    enum CMapTok {
+        case hex(String)
+        case lbracket
+        case rbracket
+        case word(String)
+    }
+    var toks: [CMapTok] = []
+    let chars = Array(text)
+    var i = 0
+    while i < chars.count {
+        let c = chars[i]
+        if c.isWhitespace {
+            i += 1
+        } else if c == "%" {
+            while i < chars.count && chars[i] != "\n" && chars[i] != "\r" { i += 1 }
+        } else if c == "<" {
+            i += 1
+            var hex = ""
+            while i < chars.count && chars[i] != ">" {
+                if !chars[i].isWhitespace { hex.append(chars[i]) }
+                i += 1
             }
-        } else if inBfRange && parts.count >= 3 {
-            let kHex = parts[0].trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
-            if kHex.count == 4 { twoByte = true }
-            if let start = parseHex(parts[0]), let end = parseHex(parts[1]), parts[2].hasPrefix("<") {
-                if var dst = parseHex(parts[2]) {
-                    for c in start...end {
-                        if let sc = UnicodeScalar(dst) { map[c] = String(sc) }
-                        dst += 1
-                    }
+            if i < chars.count { i += 1 }
+            toks.append(.hex(hex))
+        } else if c == "[" {
+            toks.append(.lbracket)
+            i += 1
+        } else if c == "]" {
+            toks.append(.rbracket)
+            i += 1
+        } else {
+            var w = ""
+            while i < chars.count && !chars[i].isWhitespace && chars[i] != "<" && chars[i] != "[" && chars[i] != "]" && chars[i] != "%" {
+                w.append(chars[i])
+                i += 1
+            }
+            toks.append(.word(w))
+        }
+    }
+
+    var ti = 0
+    while ti < toks.count {
+        guard case .word(let kw) = toks[ti] else { ti += 1; continue }
+        if kw == "begincodespacerange" {
+            ti += 1
+            while ti < toks.count {
+                if case .word("endcodespacerange") = toks[ti] { ti += 1; break }
+                if ti + 1 < toks.count, case .hex(let lo) = toks[ti], case .hex(let hi) = toks[ti + 1] {
+                    if lo.count >= 4 || hi.count >= 4 { twoByte = true }
+                    ti += 2
+                } else {
+                    ti += 1
                 }
             }
+        } else if kw == "beginbfchar" {
+            ti += 1
+            while ti < toks.count {
+                if case .word("endbfchar") = toks[ti] { ti += 1; break }
+                if ti + 1 < toks.count, case .hex(let src) = toks[ti], case .hex(let dst) = toks[ti + 1] {
+                    if src.count >= 4 { twoByte = true }
+                    if let code = UInt32(src, radix: 16) {
+                        map[code] = decodeUtf16Hex(dst)
+                    }
+                    ti += 2
+                } else {
+                    ti += 1
+                }
+            }
+        } else if kw == "beginbfrange" {
+            ti += 1
+            while ti < toks.count {
+                if case .word("endbfrange") = toks[ti] { ti += 1; break }
+                if ti + 2 < toks.count, case .hex(let sHex) = toks[ti], case .hex(let eHex) = toks[ti + 1] {
+                    if sHex.count >= 4 || eHex.count >= 4 { twoByte = true }
+                    guard let start = UInt32(sHex, radix: 16), let end = UInt32(eHex, radix: 16), start <= end else {
+                        ti += 2
+                        continue
+                    }
+                    if case .hex(let dstHex) = toks[ti + 2] {
+                        for offset in 0...(end - start) {
+                            map[start + offset] = decodeUtf16Hex(incrementHex(dstHex, by: offset))
+                        }
+                        ti += 3
+                    } else if case .lbracket = toks[ti + 2] {
+                        var ai = ti + 3
+                        var offset: UInt32 = 0
+                        while ai < toks.count {
+                            if case .rbracket = toks[ai] { ai += 1; break }
+                            if case .hex(let itemHex) = toks[ai], start + offset <= end {
+                                map[start + offset] = decodeUtf16Hex(itemHex)
+                                offset += 1
+                            }
+                            ai += 1
+                        }
+                        ti = ai
+                    } else {
+                        ti += 2
+                    }
+                } else {
+                    ti += 1
+                }
+            }
+        } else {
+            ti += 1
         }
     }
     return (map, twoByte)
 }
 
-func loadFontEncodings(cgPage: CGPDFPage) -> [String: FontEncodingInfo] {
-    guard let pageDict = cgPage.dictionary else { return [:] }
+func findInheritedResources(cgPage: CGPDFPage) -> CGPDFDictionaryRef? {
+    guard var cur = cgPage.dictionary else { return nil }
     var resDict: CGPDFDictionaryRef?
-    guard CGPDFDictionaryGetDictionary(pageDict, "Resources", &resDict), let res = resDict else { return [:] }
+    if CGPDFDictionaryGetDictionary(cur, "Resources", &resDict), let res = resDict {
+        return res
+    }
+    for _ in 0..<16 {
+        var parent: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(cur, "Parent", &parent), let p = parent else { break }
+        if CGPDFDictionaryGetDictionary(p, "Resources", &resDict), let res = resDict {
+            return res
+        }
+        cur = p
+    }
+    return nil
+}
+
+func loadFontEncodings(fromResources res: CGPDFDictionaryRef?) -> [String: FontEncodingInfo] {
+    guard let res else { return [:] }
     var fontDict: CGPDFDictionaryRef?
     guard CGPDFDictionaryGetDictionary(res, "Font", &fontDict), let fonts = fontDict else { return [:] }
 
@@ -354,6 +460,10 @@ func loadFontEncodings(cgPage: CGPDFPage) -> [String: FontEncodingInfo] {
     return box.map
 }
 
+func loadFontEncodings(cgPage: CGPDFPage) -> [String: FontEncodingInfo] {
+    loadFontEncodings(fromResources: findInheritedResources(cgPage: cgPage))
+}
+
 func decodePdfBytes(_ bytes: Data, font: FontEncodingInfo?) -> String {
     if let font, font.isTwoByte {
         var out = ""
@@ -370,11 +480,14 @@ func decodePdfBytes(_ bytes: Data, font: FontEncodingInfo?) -> String {
         return out
     }
     if let font, !font.toUnicode.isEmpty {
+        let fallbackEnc: String.Encoding = (font.encodingName == "WinAnsiEncoding") ? .windowsCP1252 : .macOSRoman
         var out = ""
         for b in bytes {
             if let s = font.toUnicode[UInt32(b)] {
                 out.append(s)
             } else if let s = font.differences[b] {
+                out.append(s)
+            } else if let s = String(data: Data([b]), encoding: fallbackEnc) {
                 out.append(s)
             } else {
                 out.append(Character(UnicodeScalar(b)))
@@ -558,6 +671,22 @@ func scanPageContentStream(_ cgPage: CGPDFPage) -> [[TextRunOp]] {
 func findFontResourcesForText(cgPage: CGPDFPage, needle: String) -> [String] {
     let blocks = scanPageContentStream(cgPage)
     let target = needle.trimmingCharacters(in: .whitespacesAndNewlines)
+    if target.isEmpty { return [] }
+
+    func fontsInRange(_ runs: [TextRunOp], startOff: Int, endOff: Int) -> [String] {
+        var cursor = 0
+        var matchedFonts: [String] = []
+        for run in runs {
+            let next = cursor + run.text.count
+            if next > startOff && cursor < endOff {
+                if !matchedFonts.contains(run.font) {
+                    matchedFonts.append(run.font)
+                }
+            }
+            cursor = next
+        }
+        return matchedFonts
+    }
 
     // 1. Exact/substring match within a single font run
     for block in blocks {
@@ -573,40 +702,51 @@ func findFontResourcesForText(cgPage: CGPDFPage, needle: String) -> [String] {
         if let range = joined.range(of: target) {
             let startOff = joined.distance(from: joined.startIndex, to: range.lowerBound)
             let endOff = joined.distance(from: joined.startIndex, to: range.upperBound)
-            var cursor = 0
-            var matchedFonts: [String] = []
-            for run in block {
-                let next = cursor + run.text.count
-                if next > startOff && cursor < endOff {
-                    if !matchedFonts.contains(run.font) {
-                        matchedFonts.append(run.font)
-                    }
-                }
-                cursor = next
-            }
+            let matchedFonts = fontsInRange(block, startOff: startOff, endOff: endOff)
             if !matchedFonts.isEmpty {
                 return matchedFonts
             }
         }
     }
-    // 3. Fallback: match across all ops concatenated (handles Quartz per-word Tm resets)
+    // 3. Match across all runs concatenated (handles per-glyph BT..ET blocks like Skia/Quartz)
     let allRuns = blocks.flatMap { $0 }
     let fullJoined = allRuns.map(\.text).joined()
     if let range = fullJoined.range(of: target) {
         let startOff = fullJoined.distance(from: fullJoined.startIndex, to: range.lowerBound)
         let endOff = fullJoined.distance(from: fullJoined.startIndex, to: range.upperBound)
-        var cursor = 0
-        var matchedFonts: [String] = []
-        for run in allRuns {
-            let next = cursor + run.text.count
-            if next > startOff && cursor < endOff {
-                if !matchedFonts.contains(run.font) {
-                    matchedFonts.append(run.font)
+        return fontsInRange(allRuns, startOff: startOff, endOff: endOff)
+    }
+    // 4. Fallback: normalize whitespace (multi-line wrapped selections) or strip whitespace
+    // (handles TJ kerning word gaps like -250 and inter-word Td/Tm positioning without glyphs).
+    func normalizeWS(_ s: String, stripAll: Bool) -> (text: String, map: [Int]) {
+        var out = ""
+        var idxMap: [Int] = []
+        var prevSpace = false
+        for (i, ch) in s.enumerated() {
+            if ch.isWhitespace || ch.isNewline {
+                if !stripAll && !prevSpace {
+                    out.append(" ")
+                    idxMap.append(i)
+                    prevSpace = true
                 }
+            } else {
+                out.append(ch)
+                idxMap.append(i)
+                prevSpace = false
             }
-            cursor = next
         }
-        return matchedFonts
+        return (out, idxMap)
+    }
+    for stripAll in [false, true] {
+        let (normFull, normMap) = normalizeWS(fullJoined, stripAll: stripAll)
+        let normTarget = normalizeWS(target, stripAll: stripAll).text
+        if !normTarget.isEmpty, let range = normFull.range(of: normTarget) {
+            let cStart = normFull.distance(from: normFull.startIndex, to: range.lowerBound)
+            let cEnd = normFull.distance(from: normFull.startIndex, to: range.upperBound)
+            let origStart = normMap[cStart]
+            let origEnd = cEnd < normMap.count ? normMap[cEnd] : fullJoined.count
+            return fontsInRange(allRuns, startOff: origStart, endOff: origEnd)
+        }
     }
     return []
 }

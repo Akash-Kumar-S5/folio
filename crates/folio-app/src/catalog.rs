@@ -28,10 +28,22 @@ pub enum ToolGroup {
 
 impl ToolKind {
     pub const ALL: [ToolKind; 16] = [
-        ToolKind::EditPdf, ToolKind::Sign, ToolKind::PdfToWord, ToolKind::WordToPdf,
-        ToolKind::PdfToJpg, ToolKind::JpgToPdf, ToolKind::PdfToPng, ToolKind::PngToPdf,
-        ToolKind::TiffToPdf, ToolKind::PptxToPdf, ToolKind::ExcelToPdf, ToolKind::Split,
-        ToolKind::Merge, ToolKind::Compress, ToolKind::Watermark, ToolKind::Rotate,
+        ToolKind::EditPdf,
+        ToolKind::Sign,
+        ToolKind::PdfToWord,
+        ToolKind::WordToPdf,
+        ToolKind::PdfToJpg,
+        ToolKind::JpgToPdf,
+        ToolKind::PdfToPng,
+        ToolKind::PngToPdf,
+        ToolKind::TiffToPdf,
+        ToolKind::PptxToPdf,
+        ToolKind::ExcelToPdf,
+        ToolKind::Split,
+        ToolKind::Merge,
+        ToolKind::Compress,
+        ToolKind::Watermark,
+        ToolKind::Rotate,
     ];
 
     pub fn title(self) -> &'static str {
@@ -82,7 +94,11 @@ impl ToolKind {
             ToolKind::EditPdf => "✎",
             ToolKind::Sign => "✍",
             ToolKind::PdfToWord | ToolKind::WordToPdf => "W",
-            ToolKind::PdfToJpg | ToolKind::JpgToPdf | ToolKind::PdfToPng | ToolKind::PngToPdf | ToolKind::TiffToPdf => "▣",
+            ToolKind::PdfToJpg
+            | ToolKind::JpgToPdf
+            | ToolKind::PdfToPng
+            | ToolKind::PngToPdf
+            | ToolKind::TiffToPdf => "▣",
             ToolKind::PptxToPdf => "P",
             ToolKind::ExcelToPdf => "X",
             ToolKind::Split => "✂",
@@ -96,7 +112,9 @@ impl ToolKind {
     pub fn group(self) -> ToolGroup {
         match self {
             ToolKind::EditPdf | ToolKind::Sign | ToolKind::Watermark => ToolGroup::Edit,
-            ToolKind::Split | ToolKind::Merge | ToolKind::Compress | ToolKind::Rotate => ToolGroup::Organize,
+            ToolKind::Split | ToolKind::Merge | ToolKind::Compress | ToolKind::Rotate => {
+                ToolGroup::Organize
+            }
             _ => ToolGroup::Convert,
         }
     }
@@ -116,7 +134,10 @@ impl ToolKind {
 
     /// True when the tool takes several input files.
     pub fn multi_input(self) -> bool {
-        matches!(self, ToolKind::Merge | ToolKind::JpgToPdf | ToolKind::PngToPdf | ToolKind::TiffToPdf)
+        matches!(
+            self,
+            ToolKind::Merge | ToolKind::JpgToPdf | ToolKind::PngToPdf | ToolKind::TiffToPdf
+        )
     }
 
     /// Edit and Sign open the editor instead of a batch tool panel.

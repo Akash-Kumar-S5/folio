@@ -10,7 +10,7 @@ use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use image::{Frame, RgbaImage};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
-fn matching_family<'a>(family: &str, fonts: &'a [String]) -> Option<&'a str> {
+pub(super) fn matching_family<'a>(family: &str, fonts: &'a [String]) -> Option<&'a str> {
     let normalized = |name: &str| {
         name.chars()
             .filter(|c| c.is_alphanumeric())
@@ -24,10 +24,58 @@ fn matching_family<'a>(family: &str, fonts: &'a [String]) -> Option<&'a str> {
             let family = normalized(family);
             fonts.iter().find(|name| normalized(name) == family)
         })
+        .or_else(|| {
+            let family = normalized(family);
+            fonts.iter().find(|name| {
+                let normalized_name = normalized(name);
+                family.strip_prefix(&normalized_name).is_some_and(|suffix| {
+                    matches!(
+                        suffix,
+                        "ps" | "psmt"
+                            | "mt"
+                            | "regular"
+                            | "roman"
+                            | "bold"
+                            | "italic"
+                            | "bolditalic"
+                            | "oblique"
+                            | "boldoblique"
+                    ) || (suffix.len() == 2
+                        && suffix.starts_with('w')
+                        && suffix.as_bytes()[1].is_ascii_digit())
+                })
+            })
+        })
         .map(String::as_str)
 }
 
-fn bitmap(page: RenderedPage) -> Result<Arc<RenderImage>, String> {
+pub(super) fn inline_font(span: &folio_core::textedit::TextSpan, fonts: &[String]) -> gpui::Font {
+    let family = if span.font.family == ".SFNS" {
+        Some(".SystemUIFont")
+    } else {
+        matching_family(&span.font.family, fonts)
+    }
+    .map(str::to_owned)
+    .unwrap_or_else(|| {
+        if span.font.monospace {
+            "Menlo".into()
+        } else if span.font.serif {
+            "Times New Roman".into()
+        } else {
+            "Helvetica".into()
+        }
+    });
+    let mut font = gpui::font(family);
+    if span.font.bold {
+        font = font.bold();
+    }
+    if span.font.italic {
+        font = font.italic();
+    }
+    font
+}
+
+pub(super) fn bitmap(page: RenderedPage) -> Result<Arc<RenderImage>, String> {
     let expected = (page.width as usize)
         .checked_mul(page.height as usize)
         .and_then(|n| n.checked_mul(4))
@@ -70,9 +118,10 @@ impl EditorView {
 
     pub(super) fn canvas(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        self.sync_preview_mode(window, cx);
         let count = self.document.as_ref().map_or(0, |d| d.page_count());
         let mut pages = Vec::new();
         for page in 0..count {
@@ -163,6 +212,27 @@ impl EditorView {
                 });
             let zoom = self.zoom;
             let visuals = super::overlay::visuals(&annotations, zoom);
+            let search_highlights: Vec<_> = self
+                .search_highlights
+                .iter()
+                .enumerate()
+                .filter(|(_, highlight)| highlight.page == page)
+                .map(|(index, highlight)| {
+                    let rect = highlight.rect;
+                    div()
+                        .absolute()
+                        .debug_selector(move || format!("editor-search-highlight-{index}"))
+                        .left(px(rect.x * zoom))
+                        .top(px(rect.y * zoom))
+                        .w(px(rect.w * zoom))
+                        .h(px(rect.h * zoom))
+                        .bg(if self.active_search_highlight == Some(index) {
+                            gpui::rgba(0xff9f1c99)
+                        } else {
+                            gpui::rgba(0xffe45c88)
+                        })
+                })
+                .collect();
             let overlay = canvas(
                 move |bounds, _, _| origin_for_paint.set(bounds),
                 move |bounds, _, window, _| {
@@ -178,6 +248,44 @@ impl EditorView {
                 .as_ref()
                 .filter(|edit| edit.page == page)
                 .map(|edit| {
+                    if edit.preview_mode && edit.paragraph.is_none() {
+                        let width = page_width.min(280.).max(1.);
+                        let height = 40.;
+                        let right = (edit.rect.x + edit.rect.w) * zoom + 8.;
+                        let left_side = edit.rect.x * zoom - width - 8.;
+                        let below = (edit.rect.y + edit.rect.h) * zoom + 8.;
+                        let (left, top) = if right + width <= page_width {
+                            (
+                                right,
+                                (edit.rect.y * zoom).clamp(0., (page_height - height).max(0.)),
+                            )
+                        } else if left_side >= 0. {
+                            (
+                                left_side,
+                                (edit.rect.y * zoom).clamp(0., (page_height - height).max(0.)),
+                            )
+                        } else {
+                            let left = (edit.rect.x * zoom).clamp(0., (page_width - width).max(0.));
+                            let top = if below + height <= page_height {
+                                below
+                            } else {
+                                (edit.rect.y * zoom - height - 8.).max(0.)
+                            };
+                            (left, top)
+                        };
+                        return div()
+                            .absolute()
+                            .debug_selector(|| "editor-preview-input".to_string())
+                            .left(px(left))
+                            .top(px(top))
+                            .w(px(width))
+                            .h(px(height))
+                            .bg(gpui::white())
+                            .border_1()
+                            .border_color(theme::accent())
+                            .child(gpui_component::input::Input::new(&edit.input))
+                            .into_any_element();
+                    }
                     let mut container = div()
                         .absolute()
                         .debug_selector(|| "editor-text-input".to_string())
@@ -185,17 +293,7 @@ impl EditorView {
                         .top(px(edit.rect.y * zoom));
                     if let Some(span) = &edit.span {
                         let fonts = cx.text_system().all_font_names();
-                        let family = matching_family(&span.font.family, &fonts)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| {
-                                if span.font.monospace {
-                                    "Menlo".into()
-                                } else if span.font.serif {
-                                    "Times New Roman".into()
-                                } else {
-                                    "Helvetica".into()
-                                }
-                            });
+                        let font = inline_font(span, &fonts);
                         let height = edit.paragraph.as_ref().map_or(edit.rect.h, |paragraph| {
                             edit.rect
                                 .h
@@ -209,6 +307,28 @@ impl EditorView {
                                     span.size * 1.2
                                 }
                             });
+                        let baseline_shift = if edit.paragraph.is_none()
+                            && !span.text.is_empty()
+                            && !span.text.contains('\n')
+                            && span.baseline >= span.rect.y - span.size
+                            && span.baseline <= span.rect.y + span.rect.h + span.size
+                        {
+                            let line = window.text_system().shape_line(
+                                span.text.clone().into(),
+                                px(span.size * zoom),
+                                &[gpui::TextRun {
+                                    len: span.text.len(),
+                                    font: font.clone(),
+                                    ..Default::default()
+                                }],
+                                None,
+                            );
+                            let offset = (px(line_height * zoom) - line.ascent - line.descent) / 2.
+                                + line.ascent;
+                            px((span.baseline - span.rect.y) * zoom) - offset
+                        } else {
+                            px(0.)
+                        };
                         container = container
                             .w(px(edit.rect.w * zoom))
                             .h(px(height * zoom))
@@ -225,7 +345,7 @@ impl EditorView {
                                 .size_full()
                                 .px_0()
                                 .py_0()
-                                .font_family(family)
+                                .font_family(font.family.clone())
                                 .font_weight(weight)
                                 .text_size(px(span.size * zoom))
                                 .line_height(px(line_height * zoom))
@@ -236,9 +356,11 @@ impl EditorView {
                             gpui_component::input::Input::new(&edit.input)
                                 .appearance(false)
                                 .size_full()
+                                .relative()
+                                .top(baseline_shift)
                                 .px_0()
                                 .py_0()
-                                .font_family(family)
+                                .font_family(font.family)
                                 .font_weight(weight)
                                 .text_size(px(span.size * zoom))
                                 .line_height(px(line_height * zoom))
@@ -246,27 +368,78 @@ impl EditorView {
                                 .when(span.font.italic, |input| input.italic())
                                 .into_any_element()
                         };
-                        container.child(child)
+                        container.child(child).into_any_element()
                     } else {
                         container
                             .w(px((edit.rect.w * zoom).max(120.)))
                             .child(gpui_component::input::Input::new(&edit.input))
+                            .into_any_element()
                     }
+                });
+            let preview_image = self
+                .text_edit
+                .as_ref()
+                .filter(|edit| edit.page == page && edit.preview_mode && edit.paragraph.is_none())
+                .and_then(|edit| edit.preview_image.as_ref())
+                .map(|preview| {
+                    div()
+                        .absolute()
+                        .debug_selector(|| "editor-preview-image".to_string())
+                        .left(px(preview.rect.x * zoom))
+                        .top(px(preview.rect.y * zoom))
+                        .w(px(preview.rect.w * zoom))
+                        .h(px(preview.rect.h * zoom))
+                        .child(img(preview.image.clone()).size_full())
                 });
             let hover = self
                 .hovered_span
                 .as_ref()
-                .filter(|span| span.page == page && self.text_edit.is_none())
-                .map(|span| {
+                .filter(|hover| hover.span.page == page && self.text_edit.is_none())
+                .map(|hover| {
+                    let span = &hover.span;
+                    let reason = hover.read_only_reason.clone();
+                    let tooltip = reason.as_ref().map(|reason| {
+                        let selector = format!("editor-read-only-tooltip:{reason}");
+                        div()
+                            .absolute()
+                            .debug_selector(move || selector.clone())
+                            .left(px((span.rect.x * zoom).min((page_width - 240.).max(0.))))
+                            .top(px((span.rect.y * zoom - 28.).max(0.)))
+                            .max_w(px(240.))
+                            .px_2()
+                            .py_1()
+                            .text_sm()
+                            .text_color(gpui::white())
+                            .bg(gpui::rgb(0x303540))
+                            .child(reason.clone())
+                    });
                     div()
                         .absolute()
-                        .left(px(span.rect.x * zoom))
-                        .top(px(span.rect.y * zoom))
-                        .w(px(span.rect.w * zoom))
-                        .h(px(span.rect.h * zoom))
-                        .bg(gpui::rgba(0x66aaff33))
-                        .border_1()
-                        .border_color(theme::accent())
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .child(
+                            div()
+                                .absolute()
+                                .debug_selector(move || {
+                                    if reason.is_some() {
+                                        "editor-hover-read-only".into()
+                                    } else {
+                                        "editor-hover-editable".into()
+                                    }
+                                })
+                                .left(px(span.rect.x * zoom))
+                                .top(px(span.rect.y * zoom))
+                                .w(px(span.rect.w * zoom))
+                                .h(px(span.rect.h * zoom))
+                                .bg(gpui::rgba(0x66aaff33))
+                                .border_1()
+                                .border_color(theme::accent())
+                                .when(hover.read_only_reason.is_some(), |outline| {
+                                    outline.border_dashed()
+                                }),
+                        )
+                        .children(tooltip)
                 });
             let origin_down = origin.clone();
             let origin_capture = origin.clone();
@@ -276,6 +449,8 @@ impl EditorView {
             let page_element = div().id(("pdf-page", page)).debug_selector(move || format!("editor-page-{page}")).relative().flex_shrink_0()
                 .w(px(page_width)).h(px(page_height)).bg(gpui::white())
                 .child(img(image).w(px(page_width)).h(px(page_height)))
+                .children(preview_image)
+                .children(search_highlights)
                 .child(overlay)
                 .children(visuals)
                 .children(hover)
@@ -290,7 +465,7 @@ impl EditorView {
                     }
                 }))
                 .on_hover(cx.listener(move |this, hovered, _, cx| {
-                    if !hovered && this.hovered_span.as_ref().is_some_and(|span| span.page == page) {
+                    if !hovered && this.hovered_span.as_ref().is_some_and(|hover| hover.span.page == page) {
                         this.hovered_span = None;
                         cx.notify();
                     }
@@ -358,12 +533,25 @@ mod tests {
     use super::*;
     #[test]
     fn matches_postscript_family_spacing() {
-        let fonts = vec!["Helvetica Neue".into(), "Helvetica".into()];
+        let fonts = vec![
+            "Helvetica Neue".into(),
+            "Helvetica".into(),
+            "Courier New".into(),
+            "Hiragino Sans".into(),
+        ];
         assert_eq!(
             matching_family("HelveticaNeue", &fonts),
             Some("Helvetica Neue")
         );
         assert_eq!(matching_family("Helvetica", &fonts), Some("Helvetica"));
+        assert_eq!(
+            matching_family("CourierNewPSMT", &fonts),
+            Some("Courier New")
+        );
+        assert_eq!(
+            matching_family("HiraginoSans-W3", &fonts),
+            Some("Hiragino Sans")
+        );
         assert_eq!(matching_family("Missing", &fonts), None);
     }
 

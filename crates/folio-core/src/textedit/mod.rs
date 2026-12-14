@@ -118,7 +118,9 @@ impl PdfDocument {
                     && previous.color == fragment.color
                     && (previous.font_size - fragment.font_size).abs() < 0.1
                     && (same_show_op
-                        || (advance_start >= previous_advance_end - 1.0
+                        || (advance_start
+                            >= previous_advance_end
+                                - (previous.font_size.max(fragment.font_size) * 0.3).max(1.0)
                             && advance_start - previous_advance_end
                                 <= previous
                                     .space_advance
@@ -128,6 +130,17 @@ impl PdfDocument {
             if can_append {
                 let group = groups.last_mut().expect("checked above");
                 let (x_min, x_max, y_min, y_max) = fragment_bounds(&fragment);
+                // A word-sized gap with no space glyph (positioned words) reads
+                // as a space, as PDFKit shows it.
+                let gap = text_advance_start(&fragment)
+                    - (text_advance_start(&group.last) + group.last.width.max(0.0));
+                if group.last.source_op_start != fragment.source_op_start
+                    && gap > group.last.font_size.max(fragment.font_size) * 0.2
+                    && !group.text.ends_with(char::is_whitespace)
+                    && !fragment.text.starts_with(char::is_whitespace)
+                {
+                    group.text.push(' ');
+                }
                 group.text.push_str(&fragment.text);
                 group.x_min = group.x_min.min(x_min);
                 group.x_max = group.x_max.max(x_max);
@@ -251,11 +264,40 @@ impl PdfDocument {
                 .total_cmp(&b.rect.y)
                 .then_with(|| a.rect.x.total_cmp(&b.rect.x))
         });
+        // Whitespace-only runs (e.g. blank lines padded with spaces) draw
+        // nothing a reader can click or edit.
+        spans.retain(|span| !span.text.trim().is_empty());
+        // Some producers map a glyph to a control character (Chrome maps its
+        // space glyph to U+000A). Show those as spaces; edits use the raw text.
+        for span in &mut spans {
+            if span.text.chars().any(char::is_control) {
+                let shown = span
+                    .text
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect();
+                let raw = std::mem::replace(&mut span.text, shown);
+                self.textedit_cache.store_raw_text(span.id.clone(), raw);
+            }
+        }
         self.textedit_cache.store_spans(page, &spans);
         Ok(spans)
     }
 
     /// Return the smallest text span under a displayed top-left point.
+    /// Why `id` cannot be edited, as a sentence the UI can show (Type3 font,
+    /// Form XObject, no visible text), or `None` when it is editable. Cheap:
+    /// uses the cached spans and does not attempt the edit. Errors only when
+    /// the span no longer exists.
+    pub fn span_read_only_reason(&self, id: &SpanId) -> Result<Option<String>> {
+        let span = self
+            .text_spans(id.page)?
+            .into_iter()
+            .find(|span| span.id == *id)
+            .ok_or_else(|| FolioError::Other("text span is stale or no longer exists".into()))?;
+        Ok(read_only_reason(&span))
+    }
+
     pub fn span_at(&self, page: usize, x: f32, y: f32) -> Result<Option<TextSpan>> {
         Ok(self
             .text_spans(page)?
@@ -277,7 +319,7 @@ impl PdfDocument {
         options: EditOptions,
     ) -> Result<EditOutcome> {
         self.prepare_edit(id, new_text, options)
-            .map(|(_, outcome)| outcome)
+            .map(|(_, outcome, _)| outcome)
     }
 
     /// Replace a text span in its content stream and reload PDFKit from the
@@ -295,9 +337,9 @@ impl PdfDocument {
         new_text: &str,
         options: EditOptions,
     ) -> Result<EditOutcome> {
-        let (bytes, outcome) = self.prepare_edit(id, new_text, options)?;
-        if outcome.resubset || outcome.substitute_font.is_some() {
-            // Font objects changed and may be shared with other pages.
+        let (bytes, outcome, page_only) = self.prepare_edit(id, new_text, options)?;
+        if !page_only {
+            // Fonts or other pages may have changed (font objects are shared).
             self.reload_from_pdf_bytes(&bytes)?;
         } else {
             self.reload_after_page_edit(&bytes, id.page)?;
@@ -310,9 +352,18 @@ impl PdfDocument {
         id: &SpanId,
         new_text: &str,
         options: EditOptions,
-    ) -> Result<(Vec<u8>, EditOutcome)> {
+    ) -> Result<(Vec<u8>, EditOutcome, bool)> {
+        // The bool is true when only the span's own page content changed
+        // (direct path), so other pages' cached spans stay valid.
         if new_text.is_empty() {
             return Err(FolioError::Other("replacement text cannot be empty".into()));
+        }
+        if new_text.trim().is_empty() {
+            // Only spaces would leave an invisible line nobody can select
+            // again; removing a line is a different operation.
+            return Err(FolioError::Other(
+                "replacement text has no visible characters".into(),
+            ));
         }
         let page_spans = self.text_spans(id.page)?;
         let span = page_spans
@@ -321,13 +372,57 @@ impl PdfDocument {
             .cloned()
             .ok_or_else(|| FolioError::Other("text span is stale or no longer exists".into()))?;
         ensure_editable(&span)?;
+        // harumi and our record matching work on the decoded text.
+        let mut span = span;
+        if let Some(raw) = self.textedit_cache.raw_text(id) {
+            span.text = raw;
+        }
         let layout = RewriteLayout {
             align: detect_alignment(&span, &page_spans, self.page_size(id.page)?.width),
             fit_width: options.fit_width,
         };
+        // Fast, exact path: every character already has a glyph in the
+        // span's font, so encode it directly and rewrite only the span's own
+        // show operators (no text search, no font change).
+        let parsed = self.textedit_cache.parsed(self.textedit_source_ref())?;
+        let direct = encode_for_span(parsed.as_lopdf(), id.page, &span, new_text, layout);
+        if let Ok(pieces) = direct.clone() {
+            let edited = rewrite_span_in_place(
+                self.textedit_source_ref(),
+                Replacement::Pieces(pieces),
+                id.page,
+                &span,
+                new_text,
+                layout,
+            )?;
+            return Ok((
+                edited,
+                EditOutcome {
+                    font_preserved: true,
+                    resubset: false,
+                    substituted_chars: Vec::new(),
+                    substitute_font: None,
+                },
+                true,
+            ));
+        }
         let source_bytes = self.textedit_source_bytes();
         let mut bytes = materialize_identity_cid_maps(&source_bytes)?;
-        let missing_outlines = if span.font.embedded && span.font.subset {
+        // For embedded simple TrueType fonts the encoder knows exactly which
+        // characters have no code (e.g. "f" drawn only inside an "fi" ligature).
+        let direct_missing = match &direct {
+            Err(missing)
+                if !missing.is_empty()
+                    && span.font.kind == FontKind::TrueType
+                    && span.font.embedded =>
+            {
+                Some(missing.clone())
+            }
+            _ => None,
+        };
+        let missing_outlines = if let Some(missing) = direct_missing {
+            missing
+        } else if span.font.embedded && span.font.subset {
             embedded_font_bytes(&bytes, id.page, &span.font.resource)
                 .map(|font_data| {
                     let mut missing = Vec::new();
@@ -372,9 +467,10 @@ impl PdfDocument {
                 Replacement::Codes(codes),
                 id.page,
                 &span,
+                new_text,
                 layout,
             )?;
-            let edited = repair_stream_lengths(&edited)?;
+            let edited = repair_stream_lengths(&edited, id.page)?;
             let edited = std14::fix_winansi_hyphens(&edited, &span, new_text)?;
             return Ok((
                 edited,
@@ -384,6 +480,7 @@ impl PdfDocument {
                     substituted_chars: Vec::new(),
                     substitute_font: None,
                 },
+                false,
             ));
         }
         let mut doc = harumi::Document::from_bytes(&bytes)
@@ -391,7 +488,14 @@ impl PdfDocument {
         let page_number = u32::try_from(id.page + 1)
             .map_err(|_| FolioError::Other("page index is too large".into()))?;
         let outcome = if !missing_outlines.is_empty() {
-            self.replace_missing_glyphs(&mut doc, page_number, &span, new_text, missing_outlines)?
+            self.replace_missing_glyphs(
+                &bytes,
+                &mut doc,
+                page_number,
+                &span,
+                new_text,
+                missing_outlines,
+            )?
         } else {
             match doc
                 .page(page_number)
@@ -416,7 +520,14 @@ impl PdfDocument {
                 Err(harumi::Error::FontCharNotMapped { .. }) => {
                     let missing =
                         missing_characters_in_subset(&bytes, page_number, &span, new_text)?;
-                    self.replace_missing_glyphs(&mut doc, page_number, &span, new_text, missing)?
+                    self.replace_missing_glyphs(
+                        &bytes,
+                        &mut doc,
+                        page_number,
+                        &span,
+                        new_text,
+                        missing,
+                    )?
                 }
                 Err(error) => {
                     return Err(FolioError::Other(format!(
@@ -448,19 +559,34 @@ impl PdfDocument {
                 },
                 id.page,
                 &span,
+                new_text,
                 layout,
             )?
+        } else if outcome.resubset {
+            // harumi changed the font; make sure the span itself now draws
+            // the new text (its text search misses per-glyph runs).
+            let edited = rewrite_relocated_span(
+                parsed.as_lopdf(),
+                &edited,
+                id.page,
+                &span,
+                new_text,
+                layout,
+            )?
+            .unwrap_or(edited);
+            restore_resubset_unicode(parsed.as_lopdf(), &edited, &span)?
         } else {
             edited
         };
-        let edited = repair_stream_lengths(&edited)?;
+        let edited = repair_stream_lengths(&edited, id.page)?;
         // std14.rs (P3): keep ASCII hyphens as 0x2D in WinAnsi simple fonts.
         let edited = std14::fix_winansi_hyphens(&edited, &span, new_text)?;
-        Ok((edited, outcome))
+        Ok((edited, outcome, false))
     }
 
     fn replace_missing_glyphs(
         &self,
+        bytes: &[u8],
         doc: &mut harumi::Document,
         page_number: u32,
         span: &TextSpan,
@@ -478,10 +604,37 @@ impl PdfDocument {
                 ))
             })?;
         if original_face_available && span.font.kind == FontKind::Type0Cid && span.font.subset {
-            match doc
-                .page(page_number)
-                .and_then(|mut page| page.replace_text_resubset(&span.text, new_text, &font_bytes))
+            // A glyph mapped to a control character (Chrome's space = U+000A)
+            // leaves harumi without a space to draw; give it a copy where those
+            // glyphs read as spaces. restore_resubset_unicode puts the original
+            // mapping back afterwards.
+            let mut spaced = None;
+            if span.text.chars().any(char::is_control)
+                && let Some(prepared) =
+                    spaced_control_mappings(bytes, page_number as usize - 1, &span.font.resource)?
             {
+                spaced = Some(harumi::Document::from_bytes(&prepared).map_err(|error| {
+                    FolioError::Other(format!("could not reopen PDF for re-subsetting: {error}"))
+                })?);
+            }
+            let search_text: String = if spaced.is_some() {
+                span.text
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect()
+            } else {
+                span.text.clone()
+            };
+            let target = spaced.as_mut().unwrap_or(&mut *doc);
+            let result = target.page(page_number).and_then(|mut page| {
+                page.replace_text_resubset(&search_text, new_text, &font_bytes)
+            });
+            if matches!(result, Ok(1))
+                && let Some(spaced) = spaced
+            {
+                *doc = spaced;
+            }
+            match result {
                 Ok(1) => {
                     return Ok(EditOutcome {
                         font_preserved: true,
@@ -530,21 +683,21 @@ impl PdfDocument {
     }
 }
 
+mod cache;
 mod decode;
 mod encode;
 mod font;
 mod layout;
-mod cache;
 mod paragraph;
 mod parse;
 mod std14;
 mod write;
 
+pub(crate) use cache::TexteditCache;
 use decode::*;
 use encode::*;
 use font::*;
 use layout::*;
-pub(crate) use cache::TexteditCache;
 pub use paragraph::{Paragraph, ParagraphAlign, ParagraphId, ParagraphOutcome};
 use parse::*;
 use write::*;

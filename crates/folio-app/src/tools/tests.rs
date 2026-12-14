@@ -14,7 +14,11 @@ struct ToolHarness {
 }
 
 impl gpui::Render for ToolHarness {
-    fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+    fn render(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
         self.tool.clone()
     }
 }
@@ -220,8 +224,8 @@ fn tool_pdf_to_jpg_runs_and_creates_valid_jpegs(cx: &mut gpui::TestAppContext) {
             Some("jpg"),
             "expected .jpg extension"
         );
-        let decoded = image::open(&jpg)
-            .unwrap_or_else(|e| panic!("failed to decode {}: {e}", jpg.display()));
+        let decoded =
+            image::open(&jpg).unwrap_or_else(|e| panic!("failed to decode {}: {e}", jpg.display()));
         assert!(decoded.width() > 0 && decoded.height() > 0);
     }
 }
@@ -261,5 +265,9 @@ fn tool_pdf_to_word_runs_and_creates_valid_docx(cx: &mut gpui::TestAppContext) {
     assert!(out.is_file(), "expected .docx output");
     let bytes = fs::read(&out).expect("read .docx");
     assert!(bytes.len() > 100, "docx should not be tiny/empty");
-    assert_eq!(&bytes[0..4], b"PK\x03\x04", "docx must be a valid ZIP archive");
+    assert_eq!(
+        &bytes[0..4],
+        b"PK\x03\x04",
+        "docx must be a valid ZIP archive"
+    );
 }

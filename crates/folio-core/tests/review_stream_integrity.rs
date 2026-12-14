@@ -22,11 +22,14 @@ fn fixture() -> Vec<u8> {
         "Resources" => resources_id,
         "Contents" => content_id,
     });
-    pdf.objects.insert(pages_id, Object::Dictionary(dictionary! {
-        "Type" => "Pages",
-        "Kids" => vec![Object::Reference(page_id)],
-        "Count" => 1,
-    }));
+    pdf.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
     let catalog_id = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
     pdf.trailer.set("Root", catalog_id);
     let mut bytes = Vec::new();
@@ -40,10 +43,9 @@ fn operation_value(operation: &Operation) -> (String, Vec<Object>) {
 
 fn operator_tokens(data: &[u8]) -> Vec<Vec<u8>> {
     const OPERATORS: &[&[u8]] = &[
-        b"q", b"Q", b"cm", b"BT", b"ET", b"Tf", b"Td", b"TD", b"Tm", b"T*",
-        b"Tj", b"TJ", b"'", b"\"", b"Tc", b"Tw", b"Tz", b"TL", b"Tr", b"Ts",
-        b"re", b"W", b"W*", b"n", b"Do", b"BMC", b"BDC", b"EMC", b"rg", b"RG",
-        b"g", b"G", b"k", b"K",
+        b"q", b"Q", b"cm", b"BT", b"ET", b"Tf", b"Td", b"TD", b"Tm", b"T*", b"Tj", b"TJ", b"'",
+        b"\"", b"Tc", b"Tw", b"Tz", b"TL", b"Tr", b"Ts", b"re", b"W", b"W*", b"n", b"Do", b"BMC",
+        b"BDC", b"EMC", b"rg", b"RG", b"g", b"G", b"k", b"K",
     ];
     let mut tokens = Vec::new();
     let mut index = 0;
@@ -174,5 +176,9 @@ fn editing_one_tj_leaves_graphics_text_state_and_other_tj_intact() {
         .iter()
         .find(|operation| operation.operator == "TJ")
         .unwrap();
-    assert!(new_ops.iter().any(|operation| operation_value(operation) == operation_value(old_tj)));
+    assert!(
+        new_ops
+            .iter()
+            .any(|operation| operation_value(operation) == operation_value(old_tj))
+    );
 }

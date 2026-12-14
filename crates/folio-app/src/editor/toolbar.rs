@@ -20,6 +20,27 @@ pub(super) fn with_temporary_pdf<T>(
     with_temporary_pdf_in(&std::env::temp_dir(), f)
 }
 
+fn save_destination(path: &Path, current: &Path) -> Result<PathBuf, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            std::fs::canonicalize(path).map_err(|error| {
+                format!(
+                    "Could not resolve save destination {}: {error}",
+                    path.display()
+                )
+            })
+        }
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && path != current => {
+            Ok(path.to_path_buf())
+        }
+        Err(error) => Err(format!(
+            "Could not access save destination {}: {error}",
+            path.display()
+        )),
+    }
+}
+
 fn with_temporary_pdf_in<T>(
     parent: &Path,
     f: impl FnOnce(&Path) -> Result<T, String>,
@@ -131,7 +152,7 @@ impl EditorView {
                         Button::new("undo")
                             .label("Undo")
                             .ghost()
-                            .disabled(self.undo.is_empty())
+                            .disabled(self.undo.is_empty() || self.text_edit.is_some())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.undo();
                                 cx.notify();
@@ -141,7 +162,7 @@ impl EditorView {
                         Button::new("redo")
                             .label("Redo")
                             .ghost()
-                            .disabled(self.redo.is_empty())
+                            .disabled(self.redo.is_empty() || self.text_edit.is_some())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.redo();
                                 cx.notify();
@@ -377,25 +398,55 @@ impl EditorView {
         let result = if self.text_edit.is_some()
             || self.signature.is_some()
             || self.pending_signature.is_some()
+            || self.gesture.is_some()
+            || self.image_bytes.is_some()
         {
             Err("Finish or cancel the current edit before saving.".into())
         } else if let Some(document) = self.document.as_ref() {
-            let parent = path
+            save_destination(&path, &self.path).and_then(|destination| {
+            let parent = destination
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
             with_temporary_pdf_in(parent, |output| {
-                document
-                    .save_with_annotations(output, &self.annotations)
-                    .map_err(|e| e.to_string())?;
                 use std::os::unix::fs::PermissionsExt;
-                let (permissions, existing) = match std::fs::metadata(&path) {
-                    Ok(metadata) => (metadata.permissions(), true),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let (permissions, existing) = match std::fs::metadata(&destination) {
+                    Ok(metadata) => {
+                        if !metadata.is_file() {
+                            return Err(format!(
+                                "Save destination is not a regular file: {}",
+                                path.display()
+                            ));
+                        }
+                        if metadata.permissions().mode() & 0o222 == 0 {
+                            return Err(format!(
+                                "Save destination is read-only: {}",
+                                path.display()
+                            ));
+                        }
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&destination)
+                            .map_err(|error| {
+                                format!(
+                                    "Save destination is not writable: {}: {error}",
+                                    path.display()
+                                )
+                            })?;
+                        (metadata.permissions(), true)
+                    }
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && path != self.path
+                            && destination == path =>
+                    {
                         (std::fs::Permissions::from_mode(0o600), false)
                     }
                     Err(e) => return Err(e.to_string()),
                 };
+                document
+                    .save_with_annotations(output, &self.annotations)
+                    .map_err(|e| e.to_string())?;
                 std::fs::set_permissions(output, permissions.clone()).map_err(|e| e.to_string())?;
                 if existing {
                     use std::os::unix::fs::OpenOptionsExt;
@@ -408,16 +459,16 @@ impl EditorView {
                         .mode(0o600)
                         .open(&backup)
                     {
-                        Ok(mut destination) => {
+                        Ok(mut backup_file) => {
                             let copied = (|| -> Result<(), String> {
                                 let mut source =
-                                    std::fs::File::open(&path).map_err(|e| e.to_string())?;
-                                std::io::copy(&mut source, &mut destination)
+                                    std::fs::File::open(&destination).map_err(|e| e.to_string())?;
+                                std::io::copy(&mut source, &mut backup_file)
                                     .map_err(|e| e.to_string())?;
-                                destination
+                                backup_file
                                     .set_permissions(permissions)
                                     .map_err(|e| e.to_string())?;
-                                destination.sync_all().map_err(|e| e.to_string())
+                                backup_file.sync_all().map_err(|e| e.to_string())
                             })();
                             if let Err(error) = copied {
                                 return match std::fs::remove_file(&backup) {
@@ -448,7 +499,8 @@ impl EditorView {
                         }
                     }
                 }
-                std::fs::rename(output, &path).map_err(|e| e.to_string())
+                std::fs::rename(output, &destination).map_err(|e| e.to_string())
+            })
             })
         } else {
             Err("No document open".into())

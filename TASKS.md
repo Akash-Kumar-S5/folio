@@ -110,9 +110,242 @@ HANDOFF — P2
 | P5 QA sweep (independent verifier) | qa — agy (wD:p6) | scripts/sweep.sh, scripts/sweep_report.md, crates/folio-core/examples/sweep.rs | for every span of every PDF in fixtures/fonts + fixtures/realworld: edit to (a) a reordering of its own chars, (b) text with new chars, (c) shorter, (d) longer; run scripts/editcheck.swift; write a pass/fail table with failure reasons; never fixes engine code, files issues in TASKS.md under the owning piece |
 | P6 Editor UI fidelity | editor — copilot (wD:p2) | crates/folio-app/src/editor/** | inline editor shows the line in matching family/size/weight/colour at every zoom; live preview via preview_edit while typing; caret, selection, arrows, Home/End, Cmd+A; Enter commits, Esc cancels, Cmd+Z/Cmd+Shift+Z; badge for original/substituted; double-click a word selects it |
 
-P6 STATUS: P6c blocked pending green build — `cargo build` currently fails in `main.rs:45`: `App` has no `on_open_urls` method; `main.rs` is outside P6's lane.
-P6c needs a public CORE read-only reason for Type3, Form XObject, and other unsupported spans; requested under P3 below. Hover badges and GPUI sweep not yet started.
-Save/Save As preserve edited font resources and stage annotations atomically; the GPUI sweep is 42/51, with all 17 previous Save As failures fixed and nine CORE failures still filed under P2.
+P6 STATUS: P6d blocked — measured every span again at 1x/2x, including individual lines for six multiline spans; unchanged normalized input no longer rewrites the PDF.
+Horizontal scaling is not implemented: GPUI has no transform for an interactive Input subtree, so a paint-only scale would misalign caret, selection, hit-testing and IME. A framework-level solution is requested below.
+Verification: `cargo build` passes; `cargo test -p folio-app` passes 46 tests (1 ignored); explicit UI sweep remains 49/51 (`target/tmp/ui-sweep/p6d2-results.log`).
+Untested: actual Type3/Form XObject hover interaction, scaled-input interaction, and screenshots (screen-recording permission unavailable).
+ISSUE (from P6, owner P11/layout): `cargo test -p folio-app --bin folio` fails `app::find::gpui_tests::replace_and_replace_all_use_one_undo_step_each`: replacement count is 2 rather than expected 3. P6's editor GPUI tests pass independently.
+ISSUE (from P6, owner QA): `tests/review_save_paths.rs::close_dirty_state_includes_an_active_annotation_gesture` clicks a blank page in the default Edit text tool and never starts a gesture; select Rectangle first, then mouse-down. The editor's own GPUI regression selects Rectangle and verifies dirty/save/cancel successfully.
+ISSUE (from P6e, owner CORE): please expose the current page rotation through a public `PdfDocument` API. P6e can detect vertical spans from geometry/width, but the public API does not expose `/Rotate`, so it cannot reliably identify 180-degree pages whose text width happens to match.
+P6e STATUS: measured-width/vertical preview mode, floating input, staged rendered crop and 120 ms debounce are implemented. Native Apple font GPUI checks pass on quartz and rotated fixtures; native-font UI sweep is 49/51 (`target/tmp/ui-sweep/p6e-apple-results.log`).
+P6 data-loss fixes: read-only destinations are refused, deleted current paths are not recreated, symlinks are preserved, pending gestures/images guard close and save, and combined undo/redo history is capped at 50 entries / 200 MiB with a visible truncation warning.
+Untested: 180-degree page detection (blocked on CORE rotation API), screenshot appearance, and full app suite pending the P11 and QA issues above. Crop rendering currently renders full pages before extracting the changed region because CORE has no region-render API.
+### P6d typography measurements
+
+Actual GPUI AppleTextSystem and inline Input layout, page 1; width error is signed against the PDF rectangle, baseline error is signed pixels. Each pair is zoom 1x / 2x; N/A means multiline/normalized original cannot be shaped as a single line. Family marked * is fallback. The refreshed measurement (`target/tmp/p6d-metrics-lines.log`) produced identical single-line values to this table.
+
+| File | Span | Family chosen | Width error % (1x / 2x) | Baseline error px (1x / 2x) |
+|---|---:|---|---:|---:|
+| fonts/multiline-paragraph.pdf | 0 | Georgia | -0.00 / -0.00 | -0.22 / 0.06 |
+| fonts/multiline-paragraph.pdf | 1 | Georgia | 0.00 / 0.00 | 0.04 / -0.43 |
+| fonts/multiline-paragraph.pdf | 2 | Georgia | 0.00 / 0.00 | 0.04 / -0.43 |
+| fonts/multiline-paragraph.pdf | 3 | Georgia | 0.00 / 0.00 | 0.04 / -0.43 |
+| fonts/multiline-paragraph.pdf | 4 | Georgia | -0.00 / -0.00 | 0.04 / -0.43 |
+| fonts/quartz-mixed.pdf | 0 | Georgia | 0.04 / 0.04 | 0.18 / -0.15 |
+| fonts/quartz-mixed.pdf | 1 | Georgia | -0.00 / -0.00 | 0.04 / -0.43 |
+| fonts/quartz-mixed.pdf | 2 | Georgia | -0.05 / -0.05 | 0.04 / -0.43 |
+| fonts/quartz-mixed.pdf | 3 | Helvetica Neue | 0.00 / 0.00 | -0.20 / -0.39 |
+| fonts/quartz-mixed.pdf | 4 | Helvetica Neue | 0.00 / 0.00 | -0.07 / -0.15 |
+| fonts/quartz-mixed.pdf | 5 | Courier New | -0.00 / -0.00 | -0.31 / -0.11 |
+| fonts/quartz-mixed.pdf | 6 | Georgia | 0.00 / 0.00 | 0.04 / -0.43 |
+| fonts/quartz-mixed.pdf | 7 | Helvetica Neue | 0.00 / 0.00 | -0.04 / -0.07 |
+| fonts/rotated-90.pdf | 0 | Courier New | 2177.51 / 2177.51 | -0.46 / 0.09 |
+| fonts/rotated-90.pdf | 1 | Helvetica Neue | 1575.62 / 1575.62 | 0.03 / -0.44 |
+| fonts/rotated-90.pdf | 2 | Georgia | 1302.95 / 1302.95 | -0.17 / -0.33 |
+| fonts/std14-helvetica.pdf | 0 | Helvetica | 0.02 / 0.02 | -0.10 / -0.20 |
+| fonts/std14-helvetica.pdf | 1 | Helvetica | 0.01 / 0.01 | 0.01 / 0.02 |
+| fonts/std14-helvetica.pdf | 2 | Helvetica | -0.01 / -0.01 | 0.01 / 0.02 |
+| fonts/std14-helvetica.pdf | 3 | Helvetica | 0.02 / 0.02 | 0.01 / 0.02 |
+| fonts/type0-identity.pdf | 0 | Georgia | 0.01 / 0.01 | -0.22 / 0.06 |
+| fonts/type0-identity.pdf | 1 | Georgia | 0.02 / 0.02 | 0.04 / -0.43 |
+| fonts/type0-identity.pdf | 2 | Georgia | 0.01 / 0.01 | 0.04 / -0.43 |
+| fonts/type0-identity.pdf | 3 | Georgia | 0.02 / 0.02 | 0.04 / -0.43 |
+| realworld/01-chrome-article.pdf | 0 | Helvetica Neue | N/A | N/A |
+| realworld/01-chrome-article.pdf | 1 | Georgia | 0.00 / 0.00 | 0.01 / 0.02 |
+| realworld/01-chrome-article.pdf | 2 | Georgia | 0.00 / 0.00 | 0.01 / 0.02 |
+| realworld/01-chrome-article.pdf | 3 | Georgia | 0.00 / 0.00 | -0.24 / 0.02 |
+| realworld/01-chrome-article.pdf | 4 | Georgia | 0.00 / 0.00 | -0.24 / 0.02 |
+| realworld/01-chrome-article.pdf | 5 | Georgia | 0.00 / 0.00 | 0.01 / 0.02 |
+| realworld/01-chrome-article.pdf | 6 | Georgia | 0.00 / 0.00 | 0.01 / 0.02 |
+| realworld/01-chrome-article.pdf | 7 | Helvetica Neue | N/A | N/A |
+| realworld/01-chrome-article.pdf | 8 | Georgia | -1.51 / -1.51 | -0.24 / 0.02 |
+| realworld/01-chrome-article.pdf | 9 | Georgia | -16.84 / -16.84 | -0.24 / 0.02 |
+| realworld/01-chrome-article.pdf | 10 | Georgia | -2.41 / -2.41 | -0.24 / 0.02 |
+| realworld/01-chrome-article.pdf | 11 | Georgia | 0.00 / 0.00 | -0.24 / 0.02 |
+| realworld/01-chrome-article.pdf | 12 | Courier New | 0.01 / 0.01 | 0.41 / -0.18 |
+| realworld/01-chrome-article.pdf | 13 | Courier New | 0.01 / 0.01 | 0.41 / -0.18 |
+| realworld/01-chrome-article.pdf | 14 | Courier New | 0.00 / 0.00 | 0.41 / -0.18 |
+| realworld/01-chrome-article.pdf | 15 | Georgia | 0.00 / 0.00 | -0.24 / 0.02 |
+| realworld/01-chrome-article.pdf | 16 | Georgia | 0.00 / 0.00 | -0.06 / -0.12 |
+| realworld/02-chrome-two-column.pdf | 0 | Helvetica Neue | -0.00 / -0.00 | 0.10 / 0.19 |
+| realworld/02-chrome-two-column.pdf | 1 | Helvetica Neue | N/A | N/A |
+| realworld/02-chrome-two-column.pdf | 2 | Georgia | 0.00 / 0.00 | -0.12 / 0.27 |
+| realworld/02-chrome-two-column.pdf | 3 | Georgia | 0.00 / 0.00 | -0.12 / 0.27 |
+| realworld/02-chrome-two-column.pdf | 4 | Helvetica Neue | 0.00 / 0.00 | 0.13 / -0.24 |
+| realworld/02-chrome-two-column.pdf | 5 | Helvetica Neue | 0.00 / 0.00 | 0.13 / -0.24 |
+| realworld/02-chrome-two-column.pdf | 6 | Helvetica Neue | 0.00 / 0.00 | 0.13 / -0.24 |
+| realworld/02-chrome-two-column.pdf | 7 | Helvetica Neue | 0.00 / 0.00 | 0.13 / -0.24 |
+| realworld/02-chrome-two-column.pdf | 8 | Helvetica Neue | 0.00 / 0.00 | -0.12 / -0.24 |
+| realworld/02-chrome-two-column.pdf | 9 | Helvetica Neue | 0.00 / 0.00 | -0.12 / -0.24 |
+| realworld/02-chrome-two-column.pdf | 10 | Helvetica Neue | 0.00 / 0.00 | -0.12 / -0.24 |
+| realworld/02-chrome-two-column.pdf | 11 | Helvetica Neue | 0.00 / 0.00 | -0.12 / -0.24 |
+| realworld/02-chrome-two-column.pdf | 12 | Helvetica Neue | 0.00 / 0.00 | 0.13 / -0.24 |
+| realworld/02-chrome-two-column.pdf | 13 | Courier New | 0.00 / 0.00 | -0.10 / -0.21 |
+| realworld/02-chrome-two-column.pdf | 14 | Courier New | 0.00 / 0.00 | -0.10 / -0.21 |
+| realworld/02-chrome-two-column.pdf | 15 | Helvetica Neue | 0.00 / 0.00 | 0.09 / -0.33 |
+| realworld/03-chrome-ligatures-kerning.pdf | 0 | Georgia | 2.43 / 2.43 | -0.28 / -0.07 |
+| realworld/03-chrome-ligatures-kerning.pdf | 1 | Georgia | 0.00 / 0.00 | -0.12 / 0.27 |
+| realworld/03-chrome-ligatures-kerning.pdf | 2 | Georgia | -0.00 / -0.00 | 0.13 / -0.23 |
+| realworld/03-chrome-ligatures-kerning.pdf | 3 | Georgia | -0.00 / -0.00 | 0.13 / -0.23 |
+| realworld/03-chrome-ligatures-kerning.pdf | 4 | Helvetica Neue | 0.00 / 0.00 | 0.16 / -0.18 |
+| realworld/03-chrome-ligatures-kerning.pdf | 5 | Helvetica Neue | -0.00 / -0.00 | 0.16 / -0.18 |
+| realworld/03-chrome-ligatures-kerning.pdf | 6 | Helvetica Neue | 0.00 / 0.00 | 0.16 / -0.18 |
+| realworld/03-chrome-ligatures-kerning.pdf | 7 | Helvetica Neue | 0.00 / 0.00 | 0.16 / -0.18 |
+| realworld/03-chrome-ligatures-kerning.pdf | 8 | Helvetica Neue | 0.00 / 0.00 | 0.16 / -0.18 |
+| realworld/03-chrome-ligatures-kerning.pdf | 9 | Helvetica Neue | 0.00 / 0.00 | 0.16 / -0.18 |
+| realworld/03-chrome-ligatures-kerning.pdf | 10 | Helvetica Neue | 0.00 / 0.00 | 0.16 / -0.18 |
+| realworld/03-chrome-ligatures-kerning.pdf | 11 | Helvetica Neue | 0.00 / 0.00 | 0.16 / -0.18 |
+| realworld/03-chrome-ligatures-kerning.pdf | 12 | Helvetica Neue | -21.66 / -21.66 | 0.31 / 0.13 |
+| realworld/03-chrome-ligatures-kerning.pdf | 13 | Georgia | 0.00 / 0.00 | 0.19 / -0.12 |
+| realworld/04-chrome-invoice-form.pdf | 0 | Helvetica * | N/A | N/A |
+| realworld/04-chrome-invoice-form.pdf | 1 | Helvetica * | 1.42 / 1.42 | 0.24 / -0.02 |
+| realworld/04-chrome-invoice-form.pdf | 2 | Helvetica * | -2.63 / -2.63 | 0.24 / -0.02 |
+| realworld/04-chrome-invoice-form.pdf | 3 | Helvetica * | N/A | N/A |
+| realworld/04-chrome-invoice-form.pdf | 4 | Helvetica * | 2.00 / 2.00 | -0.11 / -0.22 |
+| realworld/04-chrome-invoice-form.pdf | 5 | Helvetica * | 3.77 / 3.77 | -0.11 / -0.22 |
+| realworld/04-chrome-invoice-form.pdf | 6 | Courier New | 0.02 / 0.02 | -0.10 / -0.21 |
+| realworld/04-chrome-invoice-form.pdf | 7 | Courier New | 0.02 / 0.02 | -0.10 / -0.21 |
+| realworld/04-chrome-invoice-form.pdf | 8 | Courier New | 0.02 / 0.02 | -0.10 / -0.21 |
+| realworld/04-chrome-invoice-form.pdf | 9 | Helvetica * | N/A | N/A |
+| realworld/04-chrome-invoice-form.pdf | 10 | Courier New | 0.02 / 0.02 | 0.16 / -0.18 |
+| realworld/04-chrome-invoice-form.pdf | 11 | Courier New | 0.00 / 0.00 | 0.16 / -0.18 |
+| realworld/04-chrome-invoice-form.pdf | 12 | Courier New | 0.00 / 0.00 | 0.16 / -0.18 |
+| realworld/04-chrome-invoice-form.pdf | 13 | Helvetica * | 0.04 / 0.04 | 0.45 / -0.10 |
+| realworld/04-chrome-invoice-form.pdf | 14 | Courier New | 0.02 / 0.02 | 0.41 / -0.18 |
+| realworld/04-chrome-invoice-form.pdf | 15 | Courier New | 0.00 / 0.00 | 0.41 / -0.18 |
+| realworld/04-chrome-invoice-form.pdf | 16 | Courier New | 0.00 / 0.00 | 0.41 / -0.18 |
+| realworld/04-chrome-invoice-form.pdf | 17 | Helvetica * | 2.07 / 2.07 | 0.20 / -0.10 |
+| realworld/04-chrome-invoice-form.pdf | 18 | Helvetica * | -1.45 / -1.45 | 0.20 / -0.10 |
+| realworld/04-chrome-invoice-form.pdf | 19 | Courier New | 0.02 / 0.02 | 0.16 / -0.18 |
+| realworld/04-chrome-invoice-form.pdf | 20 | Courier New | 0.00 / 0.00 | 0.16 / -0.18 |
+| realworld/04-chrome-invoice-form.pdf | 21 | Courier New | 0.00 / 0.00 | 0.16 / -0.18 |
+| realworld/04-chrome-invoice-form.pdf | 22 | Helvetica * | 0.48 / 0.48 | 0.45 / -0.10 |
+| realworld/04-chrome-invoice-form.pdf | 23 | Courier New | 0.02 / 0.02 | 0.19 / -0.11 |
+| realworld/04-chrome-invoice-form.pdf | 24 | Courier New | 0.02 / 0.02 | 0.19 / -0.11 |
+| realworld/04-chrome-invoice-form.pdf | 25 | Helvetica * | 2.84 / 2.84 | -0.11 / -0.22 |
+| realworld/04-chrome-invoice-form.pdf | 26 | Helvetica * | -1.29 / -1.29 | -0.11 / -0.22 |
+| realworld/05-webkit-report.pdf | 0 | .SystemUIFont | -7.74 / -9.40 | 0.10 / -0.30 |
+| realworld/05-webkit-report.pdf | 1 | Georgia | 0.00 / 0.00 | 0.08 / -0.34 |
+| realworld/05-webkit-report.pdf | 2 | Georgia | 10.83 / 10.83 | 0.08 / 0.16 |
+| realworld/05-webkit-report.pdf | 3 | Georgia | 12.11 / 12.11 | 0.08 / 0.16 |
+| realworld/05-webkit-report.pdf | 4 | Georgia | -0.00 / -0.00 | 0.08 / -0.34 |
+| realworld/05-webkit-report.pdf | 5 | Courier New | -0.00 / -0.00 | 0.05 / 0.10 |
+| realworld/05-webkit-report.pdf | 6 | .SystemUIFont | 0.02 / -8.66 | 0.03 / 0.05 |
+| realworld/06-webkit-two-column.pdf | 0 | Helvetica Neue | 0.00 / 0.00 | 0.12 / 0.23 |
+| realworld/06-webkit-two-column.pdf | 1 | Georgia | 0.01 / 0.01 | -0.45 / -0.41 |
+| realworld/06-webkit-two-column.pdf | 2 | Georgia | -0.00 / -0.00 | -0.45 / -0.41 |
+| realworld/06-webkit-two-column.pdf | 3 | Georgia | 0.01 / 0.01 | -0.12 / -0.23 |
+| realworld/06-webkit-two-column.pdf | 4 | Georgia | 0.03 / 0.03 | -0.12 / -0.23 |
+| realworld/06-webkit-two-column.pdf | 5 | Georgia | 0.00 / 0.00 | -0.12 / 0.27 |
+| realworld/06-webkit-two-column.pdf | 6 | Georgia | 0.00 / 0.00 | -0.12 / 0.27 |
+| realworld/06-webkit-two-column.pdf | 7 | Georgia | -0.00 / -0.00 | -0.12 / 0.27 |
+| realworld/06-webkit-two-column.pdf | 8 | Georgia | -0.01 / -0.01 | -0.12 / 0.27 |
+| realworld/06-webkit-two-column.pdf | 9 | Georgia | -0.00 / -0.00 | -0.24 / 0.01 |
+| realworld/06-webkit-two-column.pdf | 10 | Georgia | -0.05 / -0.05 | -0.12 / -0.23 |
+| realworld/06-webkit-two-column.pdf | 11 | Georgia | 0.09 / 0.09 | -0.12 / -0.23 |
+| realworld/06-webkit-two-column.pdf | 12 | Georgia | -0.00 / -0.00 | -0.12 / 0.27 |
+| realworld/07-coretext-kerned-ligatures.pdf | 0 | Georgia | -0.00 / -0.00 | -0.03 / -0.07 |
+| realworld/07-coretext-kerned-ligatures.pdf | 1 | Georgia | -0.00 / -0.00 | -0.27 / -0.03 |
+| realworld/07-coretext-kerned-ligatures.pdf | 2 | Helvetica Neue | -0.00 / -0.00 | 0.04 / 0.08 |
+| realworld/07-coretext-kerned-ligatures.pdf | 3 | Helvetica Neue | 9.15 / 9.15 | -0.46 / 0.08 |
+| realworld/07-coretext-kerned-ligatures.pdf | 4 | Courier New | -0.00 / -0.00 | -0.14 / 0.23 |
+| realworld/08-coretext-cid-cjk.pdf | 0 | Helvetica Neue | 0.00 / 0.00 | -0.16 / -0.32 |
+| realworld/08-coretext-cid-cjk.pdf | 1 | Hiragino Sans | 0.00 / 0.00 | -0.18 / 0.14 |
+| realworld/08-coretext-cid-cjk.pdf | 2 | PingFang SC | 0.00 / 0.00 | 0.18 / -0.14 |
+| realworld/09-pdfkit-contract-rotated.pdf | 0 | Georgia | 0.00 / 0.00 | 0.18 / -0.15 |
+| realworld/09-pdfkit-contract-rotated.pdf | 1 | Georgia | -0.00 / -0.00 | -0.31 / -0.13 |
+| realworld/09-pdfkit-contract-rotated.pdf | 2 | Helvetica Neue | 0.00 / 0.00 | 0.17 / -0.16 |
+| realworld/09-pdfkit-contract-rotated.pdf | 3 | Helvetica Neue | 0.00 / 0.00 | 0.17 / -0.16 |
+| realworld/09-pdfkit-contract-rotated.pdf | 4 | Helvetica Neue | 0.00 / 0.00 | 0.06 / 0.13 |
+| realworld/09-pdfkit-contract-rotated.pdf | 5 | Helvetica Neue | -0.00 / -0.00 | 0.06 / 0.13 |
+| realworld/09-pdfkit-contract-rotated.pdf | 6 | Helvetica Neue | -0.00 / -0.00 | 0.06 / 0.13 |
+| realworld/10-textutil-cupsfilter.pdf | 0 | Monaco | 0.02 / 0.02 | -0.22 / 0.07 |
+| realworld/10-textutil-cupsfilter.pdf | 1 | Monaco | 0.02 / 0.02 | -0.22 / 0.07 |
+| realworld/10-textutil-cupsfilter.pdf | 2 | Monaco | -1.23 / -1.23 | -0.22 / 0.07 |
+| realworld/10-textutil-cupsfilter.pdf | 3 | Monaco | -11.24 / -11.24 | -0.22 / 0.07 |
+| realworld/11-appkit-print-op.pdf | 0 | Helvetica Neue | 0.00 / 0.00 | 0.10 / -0.31 |
+| realworld/11-appkit-print-op.pdf | 1 | Georgia | -0.00 / -0.00 | -0.18 / -0.36 |
+| realworld/11-appkit-print-op.pdf | 2 | Georgia | -0.00 / -0.00 | -0.18 / -0.36 |
+| realworld/11-appkit-print-op.pdf | 3 | Georgia | -0.05 / -0.05 | -0.18 / -0.36 |
+| realworld/11-appkit-print-op.pdf | 4 | Courier New | -0.00 / -0.00 | -0.21 / -0.41 |
+| realworld/11-appkit-print-op.pdf | 5 | Helvetica Neue | 0.00 / 0.00 | -0.28 / -0.06 |
+| realworld/12-cid2-type0-invoice.pdf | 0 | Georgia | 0.02 / 0.02 | -0.13 / -0.25 |
+| realworld/12-cid2-type0-invoice.pdf | 1 | Georgia | -0.25 / -0.25 | -0.31 / -0.13 |
+| realworld/12-cid2-type0-invoice.pdf | 2 | Georgia | 0.02 / 0.02 | -0.31 / -0.13 |
+| realworld/12-cid2-type0-invoice.pdf | 3 | Courier New | 0.02 / 0.02 | -0.07 / -0.15 |
+| realworld/12-cid2-type0-invoice.pdf | 4 | Georgia | 0.02 / 0.02 | -0.31 / -0.13 |
+| realworld/12-cid2-type0-invoice.pdf | 5 | Courier New | 0.02 / 0.02 | -0.07 / -0.15 |
+| realworld/12-cid2-type0-invoice.pdf | 6 | Georgia | 0.01 / 0.01 | -0.12 / -0.23 |
+| realworld/12-cid2-type0-invoice.pdf | 7 | Courier New | 0.02 / 0.02 | -0.07 / -0.15 |
+| realworld/12-cid2-type0-invoice.pdf | 8 | Georgia | 0.02 / 0.02 | -0.06 / -0.12 |
+
+**Multiline measurements:** GPUI-shaped width in pixels (1x / 2x), using the inline editor's chosen font. `TextSpan` supplies only a union rectangle, not per-line rectangles; PDFKit's public `text_runs` had no unique matching line for these fragments, so per-line PDF target widths and width errors are unavailable. The single-line Input removes the newlines; these measurements shape the original fragments, not the normalized combined input.
+
+| File | Span | Line | Text | Family | Shaped width px (1x / 2x) |
+|---|---:|---:|---|---|---:|
+| 01-chrome-article.pdf | 0 | 0 | Folio | Helvetica Neue | 60.594 / 121.189 |
+| 01-chrome-article.pdf | 0 | 1 | Architecture | Helvetica Neue | 152.617 / 305.233 |
+| 01-chrome-article.pdf | 0 | 2 | Overview | Helvetica Neue | 115.080 / 230.160 |
+| 01-chrome-article.pdf | 7 | 0 | Content | Helvetica Neue | 61.046 / 122.093 |
+| 01-chrome-article.pdf | 7 | 1 | Stream | Helvetica Neue | 54.807 / 109.615 |
+| 01-chrome-article.pdf | 7 | 2 | Pipeline | Helvetica Neue | 60.679 / 121.357 |
+| 02-chrome-two-column.pdf | 1 | 0 | wo-Column | Helvetica Neue | 132.816 / 265.632 |
+| 02-chrome-two-column.pdf | 1 | 1 | Quarterly | Helvetica Neue | 106.224 / 212.448 |
+| 02-chrome-two-column.pdf | 1 | 2 | Brief | Helvetica Neue | 54.192 / 108.384 |
+| 04-chrome-invoice-form.pdf | 0 | 0 | INVOICE | Helvetica | 98.684 / 197.367 |
+| 04-chrome-invoice-form.pdf | 0 | 1 | #FOL-2026-014 | Helvetica | 169.441 / 338.883 |
+| 04-chrome-invoice-form.pdf | 3 | 0 | TUS: | Helvetica | 27.334 / 54.668 |
+| 04-chrome-invoice-form.pdf | 3 | 1 | DUE | Helvetica | 25.336 / 50.672 |
+| 04-chrome-invoice-form.pdf | 3 | 2 | NET | Helvetica | 24.000 / 48.000 |
+| 04-chrome-invoice-form.pdf | 3 | 3 | 15 | Helvetica | 13.348 / 26.695 |
+| 04-chrome-invoice-form.pdf | 9 | 0 | Item | Helvetica | 17.503 / 35.007 |
+| 04-chrome-invoice-form.pdf | 9 | 1 | Description | Helvetica | 45.018 / 90.035 |
+
+**Width outliers:** 12 of 146 measurable spans exceed 3% at either zoom. Required horizontal factors, 1x / 2x, and reasons:
+
+| File | Span | Required factor | Reason remaining |
+|---|---:|---:|---|
+| fonts/rotated-90.pdf | 0 | 0.044 / 0.044 | Vertical text compared with horizontal rectangle width; outside scale bounds. |
+| fonts/rotated-90.pdf | 1 | 0.060 / 0.060 | Vertical text compared with horizontal rectangle width; outside scale bounds. |
+| fonts/rotated-90.pdf | 2 | 0.071 / 0.071 | Vertical text compared with horizontal rectangle width; outside scale bounds. |
+| realworld/01-chrome-article.pdf | 9 | 1.203 / 1.203 | Outside 0.85–1.15; retain natural width as requested. |
+| realworld/03-chrome-ligatures-kerning.pdf | 12 | 1.276 / 1.276 | Outside 0.85–1.15; retain natural width as requested. |
+| realworld/04-chrome-invoice-form.pdf | 5 | 0.964 / 0.964 | Embedded-only synthetic font; Helvetica fallback; interactive scaling unavailable. |
+| realworld/05-webkit-report.pdf | 0 | 1.084 / 1.104 | Installed system font; interactive scaling unavailable. |
+| realworld/05-webkit-report.pdf | 2 | 0.902 / 0.902 | Installed Georgia; interactive scaling unavailable. |
+| realworld/05-webkit-report.pdf | 3 | 0.892 / 0.892 | Installed Georgia; interactive scaling unavailable. |
+| realworld/05-webkit-report.pdf | 6 | 1.000 / 1.095 | Installed system font; interactive scaling unavailable at 2x. |
+| realworld/07-coretext-kerned-ligatures.pdf | 3 | 0.916 / 0.916 | Installed Helvetica Neue; interactive scaling unavailable. |
+| realworld/10-textutil-cupsfilter.pdf | 3 | 1.127 / 1.127 | Installed Monaco; interactive scaling unavailable. |
+
+ISSUE (from P6d, owner orchestrator/framework): `gpui-pre`/`gpui-component` expose no transform for an Input subtree. Implement a horizontal text scale that consistently transforms glyphs, caret, selection, mouse hit tests, scroll and IME bounds, or provide an equivalent editor component; P6 is confined to `editor/**` and cannot change those dependencies. Also expose per-line PDF geometry for grouped multiline spans. Current single-line Input strips their newlines, so committing these spans can normalize their original text.
+
+P11 hooks ready: `EditorView::all_text_spans`, `set_search_highlights`, `scroll_to_search_match`, `replace_text_spans`, `set_find_bar`.
+`SearchHighlight { page, rect }`, `SpanReplacement { span, text }`, and `SpanReplacementResult { id, outcome }` are exported from `editor`. The find-bar slot accepts `Option<AnyView>`; scrolling requires a laid-out canvas. Batch results preserve input order, reject stale/ambiguous spans and font substitution, and successful edits share one undo snapshot. An active inline/signature edit blocks the batch; highlights clear when text or pages change.
+P6 UI sweep (`target/tmp/ui-sweep/p6d-results.log`): 49/51 passed; P = pass, E = engine/edit failure.
+
+| File | Span 0 | Span 1 | Span 2 |
+|---|---|---|---|
+| fonts/multiline-paragraph.pdf | P | P | P |
+| fonts/quartz-mixed.pdf | P | P | P |
+| fonts/rotated-90.pdf | P | P | P |
+| fonts/std14-helvetica.pdf | P | P | P |
+| fonts/type0-identity.pdf | P | P | P |
+| realworld/01-chrome-article.pdf | P | P | P |
+| realworld/02-chrome-two-column.pdf | P | P | P |
+| realworld/03-chrome-ligatures-kerning.pdf | P | P | P |
+| realworld/04-chrome-invoice-form.pdf | P | P | P |
+| realworld/05-webkit-report.pdf | P | P | P |
+| realworld/06-webkit-two-column.pdf | P | P | P |
+| realworld/07-coretext-kerned-ligatures.pdf | P | P | E |
+| realworld/08-coretext-cid-cjk.pdf | P | E | P |
+| realworld/09-pdfkit-contract-rotated.pdf | P | P | P |
+| realworld/10-textutil-cupsfilter.pdf | P | P | P |
+| realworld/11-appkit-print-op.pdf | P | P | P |
+| realworld/12-cid2-type0-invoice.pdf | P | P | P |
+
+ISSUE (from P6, owner parse): `07-coretext-kerned-ligatures.pdf` span 2 reports success but both live and saved page text lack replacement `IW`; `08-coretext-cid-cjk.pdf` span 1's replacement `aJ` is missing from resource C2 both before and after Save As. See the sweep log above.
+Save/Save As preserve edited font resources and stage annotations atomically; all 17 previous Save As failures were fixed. An earlier GPUI sweep was 42/51.
 P10 hooks ready: `EditorView::is_dirty()`, `EditorView::path()`, `EditorView::save_to_current_path(cx) -> Result<(), String>`, and GPUI `cx.observe(&editor, ...)` for state/path changes. The editor updates its native title and preserves `<path>.bak` before first overwrite.
 Before the concurrent `main.rs` change, `cargo test -p folio-app` passed 38 tests, with 1 ignored; `cargo test -p folio-core` previously failed `review_duplicate_span_rect` (already filed under P2).
 Untested: spans after the first three, complex existing AcroForms/annotation combinations, visual typography/alignment, and paragraph explicit-newline round-trip (blocked on P8).
@@ -122,8 +355,8 @@ ISSUE (from P6, owner layout): `cargo build` and `cargo test -p folio-app` fail 
 `cargo test -p folio-app`: 37 passed, 1 ignored, including GPUI checks for hidden/revealed tools, PDF drop navigation, and Cmd+O.
 Blocked: Cmd+W/native close Save/Don't Save/Cancel, edited title marker, and first-save `.bak` depend on P6's requested hooks.
 
-P6 UI sweep: `cargo test -p folio-app realworld_and_fonts_ui_sweep -- --ignored --nocapture`.
-Each case independently opens the original, clicks span 0/1/2, replaces it with two reversed existing non-space characters, uses the Save As dialog, then reopens and checks page text and resource. P=pass; E=CORE commit/text failure. Outputs are `target/tmp/ui-sweep/<name>.pdf` (last saved case per file); full per-case log: `target/tmp/ui-sweep/results.log`.
+Historical P6c UI sweep (42/51): `cargo test -p folio-app realworld_and_fonts_ui_sweep -- --ignored --nocapture`.
+Each case independently opens the original, clicks span 0/1/2, replaces it with two reversed existing non-space characters, uses the Save As dialog, then reopens and checks page text and resource. P=pass; E=CORE commit/text failure. Outputs are `target/tmp/ui-sweep/<name>.pdf` (last saved case per file); full per-case log: `target/tmp/ui-sweep/p6c-results.log`.
 
 | PDF | span 0 | span 1 | span 2 |
 |---|---|---|---|
@@ -149,38 +382,64 @@ RESOLVED (P6, editor Save As): all 17 formerly renamed-resource cases pass after
 
 P4 Status: done — built 12 real-world PDFs in `fixtures/realworld/` (Chrome headless Skia Type0, Safari/WebKit `WKWebView.createPDF`, Swift CoreText/Quartz, CGPDFContext CIDFontType0, PDFKit form-heavy + Rotate 90, `textutil`+`cupsfilter` `cgtexttopdf`, AppKit `NSPrintOperation`, and multi-font `Type0/CIDFontType2` invoice with `TJ` kerning) plus `fixtures/realworld/MANIFEST.md`. Verified all 12 files with `python3 -I scripts/fontcheck.py fixtures/realworld/*.pdf` and Apple `PDFDocument` line extraction + non-white ink rendering (`300`–`4281` sampled ink pixels per page). Untested: round-trip `edit_span` / `scripts/editcheck.swift` edits against these 12 PDFs (assigned to P5 QA sweep).
 
-P5 STATUS: done — built `crates/folio-core/examples/sweep.rs`, `scripts/sweep.sh`, and `scripts/sweep_report.md` running 4 edit cases (`a_reorder`, `b_new_chars`, `c_shorter`, `d_longer`) through `scripts/editcheck.swift` across all 17 PDFs (5 `fixtures/fonts/` + 12 `fixtures/realworld/`, 221 spans, 884 cases). Results: `fixtures/fonts/` = 82 PASS / 14 FAIL / 0 SKIP (96 cases); full 17-PDF sweep = 379 PASS / 308 FAIL / 197 SKIP (884 cases, skips mostly whitespace-only spans in `10-textutil-cupsfilter.pdf`). Filed all failures as ISSUEs below. Untested: multi-edit sequences on the same document, UI editor fidelity (P6), and re-running after P1/P2/P3 fixes land.
+P5 STATUS: done (P5b sweep on latest engine + P4b `editcheck.swift`) — re-ran `scripts/sweep.sh` across all 17 PDFs (150 spans, 600 cases). Totals: `fixtures/fonts/` = **96/96 PASS** (0 FAIL, up from 90/96 on `d590022` and 82/96 initially); `fixtures/realworld/` = **373 PASS / 125 FAIL / 6 SKIP** (up from 292/299/197); overall = **469 PASS / 125 FAIL / 6 SKIP** (vs 382/305/197 on `d590022`). Added `## Failure Reasons` tables to `scripts/sweep_report.md` separating ENGINE errors (21) from CHECKER-side reasons (104), per PDF, with Top 3 + 2 examples each; updated ISSUEs under `ENGINE` below. Untested: multi-edit sequences on one PDF and UI fidelity (P6).
 
 P7 STATUS: done — generated `fixtures/big/text-150p.pdf` (150 pages, 722 KB, 4,350 spans via Swift CoreText/CGPDFContext) and `fixtures/big/mixed-40p.pdf` (40 pages, 313 KB, 751 spans via Chrome headless Skia Type0), plus `crates/folio-core/examples/perf.rs`. Release `--example perf`: `text-150p.pdf` open `77.12 ms`, `text_spans` mean `518.05 ms/page` (min `357.29`, p95 `769.83`, max `1040.55`, total `77.71 s`, MISSES `<30 ms`), `edit_span` p1/p75/p150 `422.95 / 632.68 / 751.41 ms`, save `7.50 ms`, reload `1.25 ms` (edit+save `430.45–758.91 ms`, MISSES `<300 ms`). `mixed-40p.pdf`: open `0.99 ms`, `text_spans` mean `70.01 ms/page` (MISSES `<30 ms`), `edit+save` `69.59–72.35 ms`. Untested: edits requiring re-subsetting (`resubset=true`) on 150p/40p files and debug-mode render timings.
 
 P9 STATUS: extended review complete (read-only for `textedit/**`). Added tests for malformed/truncated and bad-xref inputs, object-stream and empty-user-password encrypted edit/save/reload, q/Q + BT/ET balance, untouched TJ preservation, and a full fixtures/fonts + fixtures/realworld span sweep. Input robustness 3/3 and the minimal stream-integrity test pass. The full ignored sweep ran: successful edits saved/reloaded with balanced graphics/text state and preserved non-show state; the aggregate fails on known edit errors (including read-only form/empty spans and the tracked multi-op/font issues). The earlier duplicate-rectangle and explicit `/Rotate 0` tests still fail as expected. No source edits. Untested: malformed content-stream fuzzing and AES/V4 encryption.
 
+P9b STATUS: fresh-eyes review complete (read-only for engine sources). Added five focused tests; four expose issues in glyph encoding, inherited resources, quote-operator alignment, and marked-content metadata, and one exposes stale span cache after page stream coalescing. Existing paragraph tests cover hard breaks. Further test runs are blocked by a concurrent compile error at `textedit/mod.rs:332` (`Result` matched as `Option`); no source edits.
+
+P9c STATUS: added `tests/review_proptest.rs` with a 24-case bounded edit property across all 17 font/real-world PDFs and a 300-case ignored sweep. Replacement strategies cover empty/one/200-character, spaces, punctuation, accented Latin, Greek, CJK, emoji, RTL Arabic, combining marks, controls, and mixed text. The property test compiles; bounded runs finish in under 60 seconds and shrink failures. Checks cover clean Err behavior or save/reload, exact replacement extraction (unless substitutions are reported), unchanged other pages/spans, and q/Q + BT/ET balance. The active property currently reproduces the minimized issue below. Untested: the ignored long sweep and full `cargo test -p folio-core`.
+
+#### P9c review finding — under P1 Text edit
+- ISSUE (from review, S2): `textedit/mod.rs:256` drops whitespace-only spans during extraction after a successful edit. Minimal shrunk case from `tests/review_proptest.rs::randomized_corpus_edits_preserve_pdf_integrity`: `fixtures/fonts/multiline-paragraph.pdf`, page 0, span `"Multi-Line Paragraph Sample"` → replacement `" "`. `edit_span` returns `Ok(font_preserved=true, resubset=false, substituted_chars=[])`, but save/reopen yields no span containing the replacement (only the other four paragraph lines remain). The same minimal replacement reproduces on `fixtures/realworld/12-cid2-type0-invoice.pdf`, page 0, span `"STATEMENT #INV-904"`. The editor reports success although the whitespace replacement cannot be selected or verified.
+
+P9d STATUS: reviewed core saves, app atomic save/backup and close handling, and document undo snapshots. The direct-save child test ran and confirmed truncation on a 512-byte write limit. App path tests previously compiled and reproduced deleted-path recreation, symlink replacement, and silent overwrite of a mode-read-only PDF. A new active-gesture close-state test is added. The app test target is currently blocked by concurrent P11 compile errors in `src/find.rs` (missing lifetimes/types); an earlier full app review-test run also duplicated app unit tests and hit an unrelated existing `inline_text_selection_and_keyboard_navigation` failure. Checked: backup uses `create_new` and its existing test preserves the first backup on repeat save; save rejects active text/signature previews; no stale-byte undo-after-save defect found. Untested: active-gesture test, large-history stress, and full suites after concurrent edits settle.
+
+#### P9d user-data-loss findings
+- ISSUE (from review, owner P6 editor/Copilot, S2): `crates/folio-core/src/document.rs:1090-1098` uses `std::fs::write` directly on the requested destination, which opens/truncates an existing PDF before writing all bytes. A mid-write I/O failure leaves the user's file partial. `crates/folio-core/tests/review_save_atomic.rs::direct_save_write_failure_keeps_existing_destination_intact` reproduces this with `RLIMIT_FSIZE=512` in a child and fails because the previous file bytes are gone.
+- FIXED (P6): saving a deleted current path returns an error instead of recreating it; `review_save_paths::save_current_path_does_not_recreate_a_deleted_source` passes.
+- FIXED (P6): saving through a symlink atomically replaces its resolved target rather than the link; `review_save_paths::save_through_symlink_preserves_the_link` passes.
+- FIXED (P6): saving a mode-read-only or otherwise unwritable destination is refused before backup/rename; `review_save_paths::save_does_not_replace_a_read_only_source` passes.
+- FIXED (P6): `is_dirty` and save guards include pending gesture/image state; placement consumes the pending image, and Escape can cancel it. `editor::tests::pending_gesture_and_image_guard_save_and_can_be_cancelled` passes; reviewer test needs its tool selection fixed as noted above.
+- FIXED (P6): combined undo/redo memory is capped at 50 entries and 200 MiB including PDF and annotation allocations; oldest entries are discarded with a visible warning. Oversized individual entries cannot be retained. Focused count/byte-limit and undo/redo tests added; no large-PDF stress run.
+
 ### Issues filed by P5 (qa)
 
-#### Under P1 Encoding & glyphs
-- ISSUE (from qa): `fixtures/fonts/quartz-mixed.pdf` p0 s4 (`/TT5 AAAAAF+HelveticaNeue-Bold`) and p0 s7 (`/TT7 AAAAAH+HelveticaNeue-Italic`) fail all 4 cases: `b_new_chars` errors with `edit_span: placeholder text was not unique for font TT5 (0 matches for 12 characters)` / `font TT7 (0 matches for 12 characters)`, while `a_reorder`, `c_shorter`, `d_longer` return `Ok(font_preserved=true)` without modifying the content stream (PDFKit text stays unchanged). Same `placeholder text was not unique (0 matches)` error also hits `fixtures/realworld/08-coretext-cid-cjk.pdf` p0 s0 (`TT1`), `09-pdfkit-contract-rotated.pdf` p0 s2/s3 (`TT3`), and `10-textutil-cupsfilter.pdf` p0 s0..s3 (`TT1`, `9277 matches for 12 characters`).
-- ISSUE (from qa): `fixtures/fonts/std14-helvetica.pdf` p0 s0 (`/F1 Helvetica`) and p0 s2 (`/F2 Helvetica-Bold`) fail Check D on `a_reorder`, `c_shorter`, `d_longer` (6 cases): verified `after.pdf` keeps text on `/F1`/`/F2` in the content stream as hex strings, but ASCII `'-'` (`U+002D`) is encoded as `0xAD` (WinAnsi soft hyphen `sfthyphen`) instead of `0x2D` (`hyphen`), so `editcheck.swift` `decodePdfBytes` decodes `\u{00AD}` instead of `'-'` and fails to match.
-  - FIXED (P3, 2026-12-14): the engine was at fault, not the checker. harumi's `replace_text_preserve_font` writes `-` as 0xAD, which PDFKit and editcheck read as U+00AD. New `textedit/std14.rs::fix_winansi_hyphens` rewrites 0xAD→0x2D in that font's show strings for simple WinAnsi fonts (skipped if the user typed U+00AD or Differences remap 0x2D/0xAD). Wired by one line in mod.rs after `repair_stream_lengths`, because the bytes come from harumi in prepare_edit, not encode.rs. Verified: te_probe + editcheck pass A/B/C/D on all 6 reported cases (s0/s2 × reorder/shorter/longer) plus all 4 spans with ASCII and `Café “quoted” – €5`. Regression test: `textedit_parse.rs::winansi_edit_keeps_ascii_hyphen_as_0x2d`.
-- ISSUE (from qa): `fixtures/realworld/12-cid2-type0-invoice.pdf` p0 s0..s8 (`b_new_chars`): `edit_span` returns `Ok(font_preserved=true, resubset=true)` on `/F1`, `/F2`, `/F3`, yet spans 1..8 leave PDFKit text completely unchanged (Check A/B/C/D fail) and span 0 changes 5,285 pixels outside the span bbox (Check A/B fail).
-- ISSUE (from qa): `fixtures/realworld/01-chrome-article.pdf` p0 s0 (`F4`) and `02-chrome-two-column.pdf` p0 s1 (`F4`) fail `d_longer` with `char ' ' not found in font 'F4' ToUnicode mapping; font may be subsetted`; `09-pdfkit-contract-rotated.pdf` p0 s5 (`TT6`, `ToUnicode=True`) fails `b_new_chars`/`d_longer` with `char 'x' not found in font 'TT6' ToUnicode mapping`.
-- ISSUE (from qa): CFF / Type1 / synthetic-name fonts error instead of substituting an installed fallback font: `04-chrome-invoice-form.pdf` (`AAAAAB..F+font0000000030d011ef`) errors with `missing required glyphs and no suitable installed font was found`; `08-coretext-cid-cjk.pdf` p0 s1 (`HiraginoSans-W3`, `Type0/CIDFontType0`) errors with `CFF fonts are not supported by subsetter`, and p0 s2 (`PingFangSC-Regular`, `Type1`) errors with `required table glyf not found` (plus `a_reorder`/`c_shorter` on `/C2` lose ink in Check C).
-- ISSUE (from qa): Ligature/glyph ink drops in `09-pdfkit-contract-rotated.pdf` p1 s2 (`/TT8`, `"fi"` -> `"if"`/`"f"` Check C missing ink `["f"]`) and `03-chrome-ligatures-kerning.pdf` p0 s0 (`"WAFFLE OFFICE PROFILE"`, `d_longer` Check C missing ink `["F", "L"]`).
-- FIXED (engine/claude): edit+save takes 18–28 ms on text-150p in release. - ISSUE (from P7): `edit_span` + `save` on `fixtures/big/text-150p.pdf` takes `430.45 ms` (p1), `640.18 ms` (p75), and `758.91 ms` (p150) in `--release` (target `< 300 ms`). `save()` itself is `7.50 ms`, while `prepare_edit` + `write.rs` (`materialize_identity_cid_maps`, `harumi::Document::save_to_bytes`, and `repair_stream_lengths` calling `lopdf::Document::load_mem` + scanning all 150 pages/streams + `pdf.save_to`) re-parse and re-serialize the entire 150-page PDF multiple times, scaling linearly with page number.
+#### FIXED since `d590022` (`90/96` -> `96/96` fonts; `382` -> `469` overall PASS)
+- FIXED (P5b): `fixtures/fonts/quartz-mixed.pdf` `TT5`/`TT7` `a_reorder`/`c_shorter`/`d_longer` now PASS (`fixtures/fonts/` is **96/96 PASS**). Also eliminated: `could not locate replacement show operation` (70 -> 0), `could not map selected text ... to its show operations` (10 -> 0), `could not be matched in its content stream` (3 -> 0), `10-textutil-cupsfilter.pdf` empty/whitespace spans (58 spans / 174 skips -> 0), `01-chrome-article.pdf` `F8` missing `' '` ToUnicode error (2 -> 0), and `editcheck.swift` Check D false-negatives from `P4b` fixes.
 
-#### Under P2 Layout & width
+#### Under ENGINE (owner: claude/parse)
+- ISSUE (from qa): `edit_span` still fails with `the selected text is ambiguous (<N> identical occurrences)` (6 cases) instead of using `SpanId` on `04-chrome-invoice-form.pdf` (5: `'4'`, `'1'`, `'2'`) and `01-chrome-article.pdf` (1: `' or'`).
+- ISSUE (from qa): `edit_span` fails with `could not add the missing glyphs "<chars>" to font <font>` (9 cases) on `b_new_chars` in `12-cid2-type0-invoice.pdf` (5: `QRSTUV+Georgia` / `KLMNOP+Georgia-Bold`) and `04-chrome-invoice-form.pdf` (4: `AAAAAH+CourierNewPSMT`).
+- ISSUE (from qa): `09-pdfkit-contract-rotated.pdf` p0 s5 (`TT6`, `"ffl"` ligature font) fails all 4 cases with `unsupported simple-font character '<ch>'` / `no PDF glyph name for '<ch>'`.
+- ISSUE (from qa): `08-coretext-cid-cjk.pdf` `b_new_chars` errors on CFF/Type1 fonts instead of falling back to an installed substitute font: p0 s1 (`HiraginoSans-W3`, `Type0/CIDFontType0`) errors with `CFF fonts are not supported by subsetter`, and p0 s2 (`PingFangSC-Regular`, `Type1`) errors with `required table glyf not found`.
+- ISSUE (from qa): Successful `edit_span` calls leave PDFKit page text mismatched (Check A, 26 standalone + 10 combined) or overflow/clip adjacent pixels/ink (Check B `pixels changed outside` 6 + 7 combined, Check C `missing ink` 8 + 3 combined) in `01-chrome-article.pdf`, `02-chrome-two-column.pdf`, `03-chrome-ligatures-kerning.pdf`, `04-chrome-invoice-form.pdf`, `05-webkit-report.pdf`, `06-webkit-two-column.pdf`, `07-coretext-kerned-ligatures.pdf`, `09-pdfkit-contract-rotated.pdf` (incl. `p1 s2` `"fi"`), `10-textutil-cupsfilter.pdf`, `11-appkit-print-op.pdf`, and `12-cid2-type0-invoice.pdf`.
+- ISSUE (from qa): `text_spans` decoded text diverges from PDFKit `page.string` (`A: old text not found in before.pdf`) on `04-chrome-invoice-form.pdf` (12 cases, e.g. `'INVOICE #FOL-2026-014'`), `02-chrome-two-column.pdf` (4: `'Two-Column Quarterly Brief'`), `03-chrome-ligatures-kerning.pdf` (4: `'TRACKED SECTION SUBTITLE...'`), `07-coretext-kerned-ligatures.pdf` (4: `'WIDE KERNED SUBTITLE'`), and `08-coretext-cid-cjk.pdf` (3: `PingFangSC-Regular`).
+- ISSUE (from qa, Check D / fallback note): `04-chrome-invoice-form.pdf` `b_new_chars` (10 cases on `font0000000030d011ef`) triggers `/HR0` (`Helvetica Neue`) fallback (`font_preserved=false`, 7/10 pass Check A/B/C, failing only Check D `same_font_resource` because the synthetic font is uninstalled); `01-chrome-article.pdf` p0 s9 (`' or'`) changes font `/F6`->`/F5` or `/F4` and p0 s12..s14 `d_longer` spills into adjacent `/F6` (`["F9", "F6"]`); `11-appkit-print-op.pdf` p0 s5 (`TT5`, 4 cases), `08-coretext-cid-cjk.pdf` p0 s1 (`C2`, 3 cases), and `09-pdfkit-contract-rotated.pdf` p1 s2 (`TT8`, 3 cases) still fail `D: could not find old text in before.pdf content stream`.
+
+#### P9b review findings — under P1 Encoding & glyphs
+- ISSUE (from review, S2): `textedit/encode.rs:72-73` returns fixed MacRoman punctuation codes without consulting the simple font's `/Encoding`. On a valid WinAnsi simple-TrueType subset, re-subsetting `“quoted”` writes codes D2/D3, which WinAnsi decodes/renders as `ÒquotedÓ`. Failing regression: `tests/review_encode_winansi_symbols.rs::simple_truetype_resubset_encodes_quotes_for_the_fonts_base_encoding`.
+- ISSUE (from review, S3): `textedit/encode.rs:82-93` looks up `/Resources` only on the page dictionary. Page-tree inherited resources are valid; when a simple TrueType replacement adds `€`, expansion succeeds but encoding fails with `simple font resource was not found`. Failing regression: `tests/review_encode_inherited_resources.rs::simple_font_resubset_uses_inherited_page_resources`.
+
+#### P9b review findings — under P2 Layout & width / writer
+- ISSUE (from review, S2): `textedit/write.rs:353-356` preserves marked-content operators and properties while replacing their show op, leaving `/ActualText` with the pre-edit text. PDFKit extraction of the minimal fixture follows the visible string, but saved content still carries stale ActualText for readers/accessibility consumers. Failing regression: `tests/review_marked_content_actualtext.rs::edit_updates_actualtext_alongside_the_visible_show_operator`.
+- ISSUE (from review, S2): `textedit/write.rs:481-496` converts quote operators to `TJ` for center/right leading adjustment but keeps only the final string operand. `'` also performs `T*`; `"` additionally changes `Tw`/`Tc`. The centered `'` regression moves the edited baseline by 14pt (194→180): `tests/review_layout_quote_anchor.rs::centred_quote_operator_keeps_its_implicit_next_line_move`.
+- ISSUE (from review, S3): `textedit/write.rs:54-61` coalesces `/Contents` streams on every page during any edit, while `document.rs:347-349` invalidates only the edited page's cache and `textedit/cache.rs:54-59` retains other pages' spans. Editing page 0 leaves page 1's cached `SpanId` pointing to removed stream 1 (fresh ID is stream 0, offset 88 vs cached offset 44). Failing regression: `tests/review_cache_multistream.rs::page_edit_invalidates_other_pages_whose_stream_indices_are_rewritten`.
+
+#### Other lanes' issues (preserved)
+- FIXED (engine/claude): edit+save takes 18–28 ms on text-150p in release. - ISSUE (from P7): `edit_span` + `save` on `fixtures/big/text-150p.pdf` takes `430.45 ms` (p1), `640.18 ms` (p75), and `758.91 ms` (p150) in `--release` (target `< 300 ms`). `save()` itself is `7.50 ms`, while `prepare_edit` + `write.rs` (`materialize_identity_cid_maps`, `harumi::Document::save_to_bytes`, and `repair_stream_lengths` calling `lopdf::Document::load_mem` + scanning all 150 pages/streams + `pdf.save_to`) re-parse and re-serialize the entire 150-page PDF multiple times, scaling linearly with page number.
 - FIXED (engine/claude): nearest unused PDFKit run per span. - ISSUE (from P9 engine review, S2): `textedit/mod.rs:209` matches each extracted span to the first PDFKit run with equal text only. Two identical strings at different positions therefore receive the same first-run rectangle; `tests/review_duplicate_span_rect.rs::duplicate_text_spans_keep_their_own_rectangles` fails (both boxes start at x=72 although the second string starts at x=320). This gives the editor incorrect hit targets and feeds incorrect geometry into edit alignment.
 - ISSUE (from P6, owner parse): GPUI preview/commit fails for `02-chrome-two-column.pdf` s0 and `04-chrome-invoice-form.pdf` s2 with ambiguous identical occurrences; `04` s0/s1, `08-coretext-cid-cjk.pdf` s0/s2 and `09-pdfkit-contract-rotated.pdf` s2 report that the replacement show operation cannot be located; `08` s1 cannot map the Japanese line to show operations. `07-coretext-kerned-ligatures.pdf` s2 returns success but in-memory and saved page text both lack replacement `IW`. Exact errors are in `target/tmp/ui-sweep/results.log`.
-- ISSUE (from qa): `edit_span` matches by text string across the page rather than targeting `SpanId (page, stream_index, first_op_index)`, failing with `the selected text is ambiguous (N identical occurrences)` on `01-chrome-article.pdf` (`' or'`), `02-chrome-two-column.pdf` (`'T'`), `03-chrome-ligatures-kerning.pdf` (`'T'`, `'Y'`), and `04-chrome-invoice-form.pdf` (`'1'`, `'2'`, `'4'`, `'$450.00'`), and failing with `the selected text could not be matched in its content stream` on `11-appkit-print-op.pdf` p0 s5 (`TT5`).
-- ISSUE (from qa): Spans split across multiple `BT..ET` / `/Span << /ActualText ( ) >> BDC` ops (`quartz-mixed.pdf` TT5/TT7, `05-webkit-report.pdf` TT3, `08-coretext-cid-cjk.pdf` TT1, `09-pdfkit-contract-rotated.pdf` TT3) and silent no-op edits (`04-chrome-invoice-form.pdf` s1/s4, `05-webkit-report.pdf` s2/s5, `06-webkit-two-column.pdf` s6, `07-coretext-kerned-ligatures.pdf` s0, `08-coretext-cid-cjk.pdf` s0, `09-pdfkit-contract-rotated.pdf` s2/s3, `10-textutil-cupsfilter.pdf` s0..s2) return `Ok` without updating page text; `01-chrome-article.pdf` p0 s7 (`d_longer`) also had `preview_edit != edit_span outcome`.
-- ISSUE (from qa): `text_spans` emits whitespace-only spans (`''` / spaces) in `04-chrome-invoice-form.pdf` (s6, s7) and `10-textutil-cupsfilter.pdf` (58 spans), which fail `b_new_chars` with `could not be re-subset uniquely (0 matches)`.
-- ISSUE (from qa): Longer/new text overflows or clips adjacent pixels/ink in `01-chrome-article.pdf` (`p0 s3/s5/s10..s14`, `p1 s1`), `02-chrome-two-column.pdf` (`p0 s3/s5/s9/s14`), `03-chrome-ligatures-kerning.pdf` (`p0 s2`), `05-webkit-report.pdf` (`p0 s2`), `09-pdfkit-contract-rotated.pdf` (`p1 s2`), and `10-textutil-cupsfilter.pdf` (`p0 s0..s2`) (Check B `13..144` changed pixels outside bbox and/or Check C missing ink on trailing chars).
-
-#### Under P3 Parse & decode robustness
 - ISSUE (from P6c): please expose a public, lightweight span editability API with a user-displayable read-only reason (e.g. `PdfDocument::span_read_only_reason(&SpanId) -> Result<Option<String>>`) covering Type3, Form XObject and other unsupported spans. `ensure_editable` and `FORM_STREAM_BASE` are private; `preview_edit` performs a full rewrite and can fail for text-specific reasons, so it is not a reliable or efficient hover capability query.
 - FIXED (engine/claude): the nearest /Rotate wins, including an explicit 0. - ISSUE (from P9 engine review, S3): `textedit/parse.rs:164` uses `rotation == 0` to mean “not found yet”, so explicit `/Rotate 0` on a page is treated as absent and an inherited parent `/Rotate 90` wins. `tests/review_page_rotation_override.rs::explicit_page_rotate_zero_overrides_parent_rotation` fails: the explicit-zero page's span baseline is 94.76 instead of 92.00 for the same unrotated page. This also feeds the wrong rotation into edit layout decisions.
-- ISSUE (from qa): `text_spans` decoded text diverges from PDFKit `page.string` (newlines inserted mid-heading, dropped spaces on wide kerning, or ligature mismatch) on `01-chrome-article.pdf` p0 s0/p1 s0 (`'Folio\nArchitecture\nOverview'`), `02-chrome-two-column.pdf` p0 s1 (`'wo-Column\nQuarterly\nBrief'`), `03-chrome-ligatures-kerning.pdf` p0 s12 (`'TRACKED SECTION SUBTITLE WITH EXTRA SPAC'`), `04-chrome-invoice-form.pdf` p0 s0 (`'INVOICE\n#FOL-2026-014'`), `07-coretext-kerned-ligatures.pdf` p0 s2 (`'WIDE KERNED SUBTITLE'`), `08-coretext-cid-cjk.pdf` p0 s2 (`PingFangSC-Regular`), and `09-pdfkit-contract-rotated.pdf` p0 s5 (`'ffl'`), causing Check A/D `old text not found in before.pdf`.
 - FIXED (engine/claude): spans average 6.3 ms/page on text-150p and 4.9 ms/page on mixed-40p (release); only the first call per document is slow. - ISSUE (from P7): `text_spans(page)` misses the `< 30 ms/page` target on both large fixtures in `--release`: `text-150p.pdf` averages `518.05 ms/page` (`357.29 ms` min, `769.83 ms` p95, `1040.55 ms` max, `77.71 s` total for 150 pages) and `mixed-40p.pdf` averages `70.01 ms/page` (`41.75 ms` min, `90.19 ms` p95, `170.40 ms` max). Root causes: `text_spans` clones `textedit_source_bytes` and parses the entire document from scratch in both `lopdf::Document::load_mem` and `harumi::Document::from_bytes` per page call, and `parse.rs::source_text_color` re-decompresses and re-tokenizes the page content stream from offset 0 for every `TextFragment`.
 
 Rules: touch only your files; another piece's bug goes in TASKS.md under that piece as
 `ISSUE (from <agent>): ...`. Until SPLIT DONE, P2/P3 write failing tests and read code
 only. No commits (orchestrator commits). No installs, no sudo, no rm -rf.
+
+P11 STATUS: complete — Cmd+F opens an all-page find bar with case and whole-word options, highlighted matches, Enter/Shift+Enter navigation, Replace, and Replace All. Edits use the public editor batch hook, keep the original font, report replaced/skipped occurrence counts, and Replace All is one undo step. GPUI interaction tests pass on `quartz-mixed.pdf` and `multiline-paragraph.pdf`; `cargo test -p folio-app --bin folio` passes (56 tests). Full `cargo test -p folio-app` has one unrelated review integration failure: `close_dirty_state_includes_an_active_annotation_gesture` in `tests/review_save_paths.rs:160` (P9/P6 lane). Untested: UI display for replacement cases skipped due to read-only spans or font substitution.
+P12 STATUS: complete — root release profile uses thin LTO, one codegen unit, and stripping. `scripts/release.sh` builds and bundles Folio.app, applies and verifies an ad-hoc signature, reports Gatekeeper rejection (exit 3, expected), and creates `target/Folio.dmg`; `hdiutil imageinfo` recognizes the compressed UDIF. Artifact sizes: app 24 MB, DMG 11 MB. Cold `open -a` with `multiline-paragraph.pdf` reached the visible 1264×877 editor window in 2.383 s; PID 7544 was terminated. `hdiutil verify`/attach could not run in this environment (Resource temporarily unavailable).
+P4b STATUS: done — fixed `scripts/editcheck.swift` Check D to tokenize `/ToUnicode` CMaps without whitespace (`<src><dst>`, `begincodespacerange`, `beginbfchar`, scalar and array `beginbfrange`, multi-unit UTF-16BE), inherit `/Resources` via `/Parent`, fall back to `/Differences` + `/Encoding` (`WinAnsi`/`MacRoman`) for unmapped 1-byte codes, ignore `TJ` kerning numbers while decoding 2-byte CIDs/1-byte strings, and normalize/strip whitespace across split `BT..ET`/kerned `TJ` gaps. Verified with `./target/release/examples/sweep`: `04-chrome-invoice-form.pdf` reports `D=True` (`before == after`) on `Qty`/`Unit Price`/`Amount` (`/G6`), `Total Due`/`$1,300.00` (`/G8`), `CLIENT NAME` (`/G3`), and `INVOICE #FOL-2026-014` (`/G1`), and `quartz-mixed.pdf` passes all checks (`exit=0`, `D=True` on `/TT1`, `/TT2`, `/TT6`). Negative tests still exit 1 on Check D: content-stream whiteout (`/F1` -> `/F4` on `std14-helvetica.pdf`: Check B/C pass, Check D fails `font resource changed from /F1 to /F4`) and annotation whiteout (`quartz-mixed.pdf`: `new text is not drawn in after.pdf page content stream`). Untested: full `scripts/sweep.sh` rerun across every remaining corpus file, CMap `bfrange` with array destinations/Type3 glyph decoding in live fixtures, and encrypted/Form-XObject-only streams in `editcheck.swift`.

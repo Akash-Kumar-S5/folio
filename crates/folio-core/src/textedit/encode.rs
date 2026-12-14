@@ -61,6 +61,49 @@ pub(super) fn glyph_name_for_character(character: char) -> Option<&'static str> 
     }
 }
 
+/// The font dictionary named `resource` on a page, following inherited
+/// `/Resources` up the page tree.
+pub(super) fn page_font_dict<'a>(
+    pdf: &'a lopdf::Document,
+    page_id: lopdf::ObjectId,
+    resource: &str,
+) -> Option<&'a lopdf::Dictionary> {
+    let mut id = page_id;
+    for _ in 0..32 {
+        let dictionary = pdf.get_object(id).ok()?.as_dict().ok()?;
+        if let Some(resources) = dictionary
+            .get(b"Resources")
+            .ok()
+            .and_then(|object| resolve(pdf, object))
+            .and_then(|object| object.as_dict().ok())
+        {
+            return resources
+                .get(b"Font")
+                .ok()
+                .and_then(|object| resolve(pdf, object))
+                .and_then(|object| object.as_dict().ok())
+                .and_then(|fonts| fonts.get(resource.as_bytes()).ok())
+                .and_then(|object| resolve(pdf, object))
+                .and_then(|object| object.as_dict().ok());
+        }
+        id = dictionary.get(b"Parent").ok()?.as_reference().ok()?;
+    }
+    None
+}
+
+/// Character → one-byte code under a simple font's own `/Encoding`
+/// (WinAnsi, MacRoman, Standard, Differences), whatever glyphs it embeds.
+pub(super) fn encoding_codes(
+    pdf: &lopdf::Document,
+    font: &lopdf::Dictionary,
+) -> std::collections::HashMap<char, u8> {
+    FontDecoder::new(pdf, font)
+        .reverse_map(false)
+        .into_iter()
+        .filter_map(|(character, code)| (code.len() == 1).then(|| (character, code[0])))
+        .collect()
+}
+
 pub(super) fn simple_font_code_for_pdf(
     pdf: &lopdf::Document,
     page_id: lopdf::ObjectId,
@@ -69,28 +112,14 @@ pub(super) fn simple_font_code_for_pdf(
 ) -> Result<u8> {
     use lopdf::Object;
 
-    if let Some(code) = simple_font_code(character) {
-        return Ok(code);
+    let font = page_font_dict(pdf, page_id, resource)
+        .ok_or_else(|| FolioError::Other("simple font resource was not found".into()))?;
+    if let Some(code) = encoding_codes(pdf, font).get(&character) {
+        return Ok(*code);
     }
     let glyph_name = glyph_name_for_character(character).ok_or_else(|| {
         FolioError::Other(format!("unsupported simple-font character {character:?}"))
     })?;
-    let page = pdf
-        .get_object(page_id)
-        .and_then(lopdf::Object::as_dict)
-        .map_err(|error| FolioError::Other(error.to_string()))?;
-    let font = page
-        .get(b"Resources")
-        .ok()
-        .and_then(|object| resolve(pdf, object))
-        .and_then(|object| object.as_dict().ok())
-        .and_then(|resources| resources.get(b"Font").ok())
-        .and_then(|object| resolve(pdf, object))
-        .and_then(|object| object.as_dict().ok())
-        .and_then(|fonts| fonts.get(resource.as_bytes()).ok())
-        .and_then(|object| resolve(pdf, object))
-        .and_then(|object| object.as_dict().ok())
-        .ok_or_else(|| FolioError::Other("simple font resource was not found".into()))?;
     let differences = font
         .get(b"Encoding")
         .ok()
@@ -170,8 +199,9 @@ pub(super) fn encode_simple_font_text(
     resource: &str,
     text: &str,
 ) -> Result<Vec<u8>> {
-    let pdf = lopdf::Document::load_mem(bytes)
-        .map_err(|error| FolioError::Other(format!("could not reopen expanded font PDF: {error}")))?;
+    let pdf = lopdf::Document::load_mem(bytes).map_err(|error| {
+        FolioError::Other(format!("could not reopen expanded font PDF: {error}"))
+    })?;
     let page_id = *pdf
         .get_pages()
         .values()

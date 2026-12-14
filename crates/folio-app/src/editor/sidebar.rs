@@ -135,6 +135,11 @@ impl EditorView {
     }
 
     fn page_op(&mut self, op: Operation, cx: &mut Context<Self>) {
+        if self.text_edit.is_some() {
+            self.error = Some("Finish or cancel the current text edit first.".into());
+            cx.notify();
+            return;
+        }
         let page = self.page;
         let page_height = if matches!(op, Operation::Rotate) {
             match self
@@ -175,6 +180,8 @@ impl EditorView {
             cx.notify();
             return;
         }
+        self.search_highlights.clear();
+        self.active_search_highlight = None;
         match op {
             Operation::Delete => {
                 self.annotations.retain(|a| a.page() != page);
@@ -218,8 +225,7 @@ impl EditorView {
         }
         self.cache.clear();
         self.cached_scales.clear();
-        self.undo.push(previous);
-        self.redo.clear();
+        self.record_history(previous);
         self.selected = None;
         self.dirty = true;
         self.error = None;

@@ -46,11 +46,17 @@ pub(super) fn materialize_identity_cid_maps(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-pub(super) fn repair_stream_lengths(bytes: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn repair_stream_lengths(bytes: &[u8], edited_page: usize) -> Result<Vec<u8>> {
     let mut pdf = lopdf::Document::load_mem(bytes)
         .map_err(|error| FolioError::Other(format!("could not reopen edited PDF: {error}")))?;
     repair_to_unicode_cmaps(&mut pdf);
-    let pages = pdf.page_iter().collect::<Vec<_>>();
+    // Coalesce only the edited page: other pages keep their stream indices
+    // (and with them their SpanIds).
+    let pages = pdf
+        .page_iter()
+        .nth(edited_page)
+        .into_iter()
+        .collect::<Vec<_>>();
     for page_id in pages {
         if pdf.get_page_contents(page_id).len() > 1 {
             let content = pdf.get_page_content(page_id);
@@ -87,6 +93,81 @@ pub(super) enum Replacement<'a> {
     },
     /// Font codes encoded directly (simple fonts whose glyphs were added).
     Codes(Vec<u8>),
+    /// Text encoded with the font's existing glyphs (see `encode_for_span`).
+    Pieces(Vec<ShowPiece>),
+}
+
+/// One element of a direct-encoded replacement.
+#[derive(Clone, Debug)]
+pub(super) enum ShowPiece {
+    Codes(Vec<u8>),
+    /// A TJ adjustment in thousandths of an em (negative moves right).
+    Kern(f32),
+}
+
+/// Encode `text` with the glyphs the span's font already has, so the edit
+/// needs no font change and no text search. `Err(missing)` lists characters
+/// with no glyph; `Err([])` means this path does not apply (no record found,
+/// or the line needs widths a std14 font cannot provide here).
+pub(super) fn encode_for_span(
+    pdf: &lopdf::Document,
+    page_index: usize,
+    span: &TextSpan,
+    text: &str,
+    layout: RewriteLayout,
+) -> std::result::Result<Vec<ShowPiece>, Vec<char>> {
+    let page_id = *pdf
+        .get_pages()
+        .values()
+        .nth(page_index)
+        .ok_or_else(Vec::new)?;
+    let page_text = interpret_page(pdf, page_id);
+    let record = page_text
+        .records
+        .iter()
+        .find(|record| {
+            record.source == ShowSource::Page(span.id.stream_index)
+                && record.offset == span.id.first_op_index
+        })
+        .ok_or_else(Vec::new)?;
+    let decoder = &page_text.decoders[record.font_id];
+    if !decoder.has_widths() && (layout.align != LineAlign::Left || layout.fit_width) {
+        return Err(Vec::new());
+    }
+    let mut map = decoder.reverse_map(span.font.embedded);
+    // Codes the span itself draws are ground truth (and the only source for
+    // CID fonts without a ToUnicode map).
+    for (character, code) in learned_codes(&page_text, span) {
+        map.insert(character, code);
+    }
+    let mut pieces: Vec<ShowPiece> = Vec::new();
+    let mut missing = Vec::new();
+    for character in text.chars() {
+        match map
+            .get(&character)
+            .cloned()
+            .or_else(|| decoder.encode_extra(character))
+        {
+            Some(code) => match pieces.last_mut() {
+                Some(ShowPiece::Codes(codes)) => codes.extend_from_slice(&code),
+                _ => pieces.push(ShowPiece::Codes(code)),
+            },
+            None if character == ' ' => pieces.push(ShowPiece::Kern(-decoder.space_advance())),
+            None => missing.push(character),
+        }
+    }
+    if !missing.is_empty() {
+        missing.dedup();
+        return Err(missing);
+    }
+    if pieces
+        .iter()
+        .any(|piece| matches!(piece, ShowPiece::Codes(_)))
+    {
+        Ok(pieces)
+    } else {
+        Err(Vec::new())
+    }
 }
 
 /// How the rewritten line is laid out relative to the original.
@@ -105,6 +186,7 @@ pub(super) fn rewrite_span_in_place(
     replacement: Replacement<'_>,
     page_index: usize,
     span: &TextSpan,
+    new_text: &str,
     layout: RewriteLayout,
 ) -> Result<Vec<u8>> {
     use lopdf::{Object, StringFormat, content::Operation};
@@ -140,58 +222,19 @@ pub(super) fn rewrite_span_in_place(
 
     // --- select the span's show operations (records of its font, same line).
     let page_text = interpret_page(&original, original_page);
-    let source_records = page_text
-        .records
-        .iter()
-        .filter(|record| {
-            record.source == ShowSource::Page(stream_index)
-                && record.font_resource == span.font.resource
-        })
-        .collect::<Vec<_>>();
-    let squash = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-    let wanted = squash(&span.text);
-    let start_record_index = source_records
-        .iter()
-        .position(|record| record.offset == span.id.first_op_index)
-        .or_else(|| {
-            source_records
-                .iter()
-                .position(|record| !record.text.trim().is_empty() && wanted.starts_with(&squash(&record.text)))
-        })
-        .ok_or_else(|| FolioError::Other("could not locate selected show operation".into()))?;
-    let first_record = source_records[start_record_index];
-    let mut selected = Vec::new();
-    let mut selected_text = String::new();
-    for record in source_records.iter().skip(start_record_index) {
-        if (record.start.1 - first_record.start.1).abs() > (span.size * 0.25).max(1.5) {
-            break;
-        }
-        if !selected.is_empty() && record.start.0 < first_record.start.0 - 1.0 {
-            break;
-        }
-        let next = format!("{selected_text}{}", record.text);
-        if !wanted.starts_with(&squash(&next)) && !squash(&record.text).is_empty() {
-            break;
-        }
-        selected.push(*record);
-        selected_text = next;
-        if squash(&selected_text) == wanted {
-            break;
-        }
-    }
-    if squash(&selected_text) != wanted {
-        return Err(FolioError::Other(format!(
-            "could not map selected text {:?} to its show operations (mapped {:?})",
-            span.text, selected_text
-        )));
-    }
+    let selected = select_span_records(&page_text, span)?;
+    let first_record = selected[0];
     // Trailing whitespace-only ops of the same line belong to the span too.
     let selected_offsets: std::collections::HashSet<usize> =
         selected.iter().map(|record| record.offset).collect();
     let selected_indices = original_lex
         .iter()
         .enumerate()
-        .filter_map(|(index, operation)| selected_offsets.contains(&operation.offset).then_some(index))
+        .filter_map(|(index, operation)| {
+            selected_offsets
+                .contains(&operation.offset)
+                .then_some(index)
+        })
         .collect::<Vec<_>>();
     let first_selected = *selected_indices
         .first()
@@ -205,12 +248,43 @@ pub(super) fn rewrite_span_in_place(
     // --- the replacement operation.
     let mut measured_width = None;
     let replacement_op = match replacement {
-        Replacement::Codes(codes) => Operation::new("Tj", vec![Object::String(codes, StringFormat::Hexadecimal)]),
-        Replacement::Harumi { bytes, new_text, measured_width: width } => {
+        Replacement::Codes(codes) => {
+            Operation::new("Tj", vec![Object::String(codes, StringFormat::Hexadecimal)])
+        }
+        Replacement::Pieces(pieces) => match pieces.as_slice() {
+            [ShowPiece::Codes(codes)] => Operation::new(
+                "Tj",
+                vec![Object::String(codes.clone(), StringFormat::Hexadecimal)],
+            ),
+            _ => Operation::new(
+                "TJ",
+                vec![Object::Array(
+                    pieces
+                        .iter()
+                        .map(|piece| match piece {
+                            ShowPiece::Codes(codes) => {
+                                Object::String(codes.clone(), StringFormat::Hexadecimal)
+                            }
+                            ShowPiece::Kern(adjust) => Object::Real(f64::from(*adjust)),
+                        })
+                        .collect(),
+                )],
+            ),
+        },
+        Replacement::Harumi {
+            bytes,
+            new_text,
+            measured_width: width,
+        } => {
             measured_width = (width > 0.0).then_some(width);
             harumi_replacement_op(bytes, page_index, span, new_text, first_record)?
         }
     };
+    // A quote operator also moves to the next line (`'` = T* Tj) and, for
+    // `"`, sets Tw and Tc first. Keep those effects as explicit operators
+    // and write the new text as a plain Tj/TJ after them.
+    let quote_prefix = quote_side_effects(&original_ops.operations[first_selected]);
+    let replacement_op = plain_show(replacement_op);
 
     // --- widths in default user space, measured with the font's own widths.
     let decoder = &page_text.decoders[first_record.font_id];
@@ -254,7 +328,9 @@ pub(super) fn rewrite_span_in_place(
     } else if layout.align != LineAlign::Left
         && rotation % 360 == 0
         && horizontal
-        && text_to_user > 0.0 && horizontal_text_scale > 0.0 {
+        && text_to_user > 0.0
+        && horizontal_text_scale > 0.0
+    {
         // Keep the centre or right anchor: shift the start along the line
         // with a leading TJ adjustment (also advances any text after it).
         let shift = match layout.align {
@@ -268,15 +344,26 @@ pub(super) fn rewrite_span_in_place(
         }
     }
 
+    let mut original_ops = original_ops;
+    refresh_actual_text(
+        &mut original_ops.operations,
+        &selected_set,
+        first_selected,
+        new_text,
+    );
     let mut output = Vec::<Operation>::with_capacity(original_ops.operations.len() + 2);
     for (index, operation) in original_ops.operations.into_iter().enumerate() {
         if index == first_selected {
             if let Some(scale) = fit_scale {
                 output.push(Operation::new("Tz", vec![Object::Real(f64::from(scale))]));
             }
+            output.extend(quote_prefix.iter().cloned());
             output.push(replacement_op.clone());
             if fit_scale.is_some() {
-                output.push(Operation::new("Tz", vec![Object::Real(f64::from(prior_scale))]));
+                output.push(Operation::new(
+                    "Tz",
+                    vec![Object::Real(f64::from(prior_scale))],
+                ));
             }
         }
         if selected_set.contains(&index) {
@@ -291,12 +378,14 @@ pub(super) fn rewrite_span_in_place(
     stream.set_plain_content(
         lopdf::content::Content { operations: output }
             .encode()
-            .map_err(|error| FolioError::Other(format!("could not encode edited text stream: {error}")))?,
+            .map_err(|error| {
+                FolioError::Other(format!("could not encode edited text stream: {error}"))
+            })?,
     );
     let mut bytes = Vec::new();
-    original
-        .save_to(&mut bytes)
-        .map_err(|error| FolioError::Other(format!("could not save edited text stream: {error}")))?;
+    original.save_to(&mut bytes).map_err(|error| {
+        FolioError::Other(format!("could not save edited text stream: {error}"))
+    })?;
     Ok(bytes)
 }
 
@@ -334,7 +423,9 @@ fn harumi_replacement_op(
             distance(a.start, first_record.start).total_cmp(&distance(b.start, first_record.start))
         })
         .ok_or_else(|| {
-            FolioError::Other(format!("could not locate replacement show operation for {new_text:?}"))
+            FolioError::Other(format!(
+                "could not locate replacement show operation for {new_text:?}"
+            ))
         })?;
     let ShowSource::Page(stream_index) = target.source else {
         unreachable!("filtered to page streams")
@@ -349,11 +440,14 @@ fn harumi_replacement_op(
         .map_err(|error| FolioError::Other(error.to_string()))?
         .decompressed_content()
         .map_err(|error| FolioError::Other(error.to_string()))?;
-    let ops = lopdf::content::Content::decode(&data)
-        .map_err(|error| FolioError::Other(format!("could not decode replacement text stream: {error}")))?;
+    let ops = lopdf::content::Content::decode(&data).map_err(|error| {
+        FolioError::Other(format!("could not decode replacement text stream: {error}"))
+    })?;
     let lex = lex_content(&data);
     if lex.len() != ops.operations.len() {
-        return Err(FolioError::Other("replacement lexer and operator decoder disagreed".into()));
+        return Err(FolioError::Other(
+            "replacement lexer and operator decoder disagreed".into(),
+        ));
     }
     let index = lex
         .iter()
@@ -363,7 +457,11 @@ fn harumi_replacement_op(
 }
 
 /// Advance of a Tj/TJ operation in text space (before Tm × CTM).
-fn show_op_width(decoder: &FontDecoder<'_>, operation: &lopdf::content::Operation, record: &ShowRecord) -> f32 {
+fn show_op_width(
+    decoder: &FontDecoder<'_>,
+    operation: &lopdf::content::Operation,
+    record: &ShowRecord,
+) -> f32 {
     use lopdf::Object;
     let font_size = record.font_size;
     let th = record.horizontal_scale;
@@ -407,7 +505,10 @@ fn show_op_width(decoder: &FontDecoder<'_>, operation: &lopdf::content::Operatio
 }
 
 /// Turn `Tj (s)` / `TJ [..]` into `TJ [adjust ..]`.
-fn with_leading_adjustment(operation: lopdf::content::Operation, adjust: f32) -> lopdf::content::Operation {
+fn with_leading_adjustment(
+    operation: lopdf::content::Operation,
+    adjust: f32,
+) -> lopdf::content::Operation {
     use lopdf::Object;
     let mut items = vec![Object::Real(f64::from(adjust))];
     match operation.operator.as_str() {
@@ -468,4 +569,483 @@ pub(super) fn repair_to_unicode_cmaps(pdf: &mut lopdf::Document) {
         stream.dict.remove(b"Filter");
         stream.dict.remove(b"DecodeParms");
     }
+}
+
+/// Text for matching show operators against a span: whitespace removed and
+/// Latin ligature characters expanded (a ToUnicode map may give "\u{fb01}"
+/// where PDFKit gives "fi").
+pub(super) fn comparable_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars().filter(|c| !c.is_whitespace()) {
+        match character {
+            '\u{fb00}' => out.push_str("ff"),
+            '\u{fb01}' => out.push_str("fi"),
+            '\u{fb02}' => out.push_str("fl"),
+            '\u{fb03}' => out.push_str("ffi"),
+            '\u{fb04}' => out.push_str("ffl"),
+            '\u{fb05}' | '\u{fb06}' => out.push_str("st"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The show records that draw `span`: from its first operator, records of
+/// the same font on the same line whose text spells the span (whitespace
+/// and ligatures ignored). Fonts our decoder cannot read (no ToUnicode, a
+/// predefined CID collection) are matched by glyph count instead.
+pub(super) fn select_span_records<'r>(
+    page_text: &'r PageText<'_>,
+    span: &TextSpan,
+) -> Result<Vec<&'r ShowRecord>> {
+    let source_records = page_text
+        .records
+        .iter()
+        .filter(|record| {
+            record.source == ShowSource::Page(span.id.stream_index)
+                && record.font_resource == span.font.resource
+        })
+        .collect::<Vec<_>>();
+    let wanted = comparable_text(&span.text);
+    let start = source_records
+        .iter()
+        .position(|record| record.offset == span.id.first_op_index)
+        .or_else(|| {
+            source_records.iter().position(|record| {
+                !record.text.trim().is_empty() && wanted.starts_with(&comparable_text(&record.text))
+            })
+        })
+        .ok_or_else(|| FolioError::Other("could not locate selected show operation".into()))?;
+    let first = source_records[start];
+    let same_line = |record: &ShowRecord, any_selected: bool| {
+        (record.start.1 - first.start.1).abs() <= (span.size * 0.25).max(1.5)
+            && (!any_selected || record.start.0 >= first.start.0 - 1.0)
+    };
+
+    // 1. By decoded text.
+    let mut selected = Vec::new();
+    let mut text = String::new();
+    for record in source_records.iter().skip(start) {
+        if !same_line(record, !selected.is_empty()) {
+            break;
+        }
+        let next = format!("{text}{}", record.text);
+        if !wanted.starts_with(&comparable_text(&next)) && !comparable_text(&record.text).is_empty()
+        {
+            break;
+        }
+        selected.push(*record);
+        text = next;
+        if comparable_text(&text) == wanted {
+            return Ok(selected);
+        }
+    }
+
+    // 2. By glyph count, for fonts whose codes we cannot decode.
+    let code_len = page_text.decoders[first.font_id].code_len().max(1);
+    let all_chars = span.text.chars().count();
+    let visible_chars = span.text.chars().filter(|c| !c.is_whitespace()).count();
+    let mut selected = Vec::new();
+    let mut codes = 0usize;
+    for record in source_records.iter().skip(start) {
+        if !same_line(record, !selected.is_empty()) || record.font_id != first.font_id {
+            break;
+        }
+        selected.push(*record);
+        codes += record.codes.len() / code_len;
+        if codes == all_chars || codes == visible_chars {
+            return Ok(selected);
+        }
+        if codes > all_chars {
+            break;
+        }
+    }
+    Err(FolioError::Other(format!(
+        "could not map selected text {:?} to its show operations (mapped {:?}; first operator decodes as {:?})",
+        span.text, text, first.text
+    )))
+}
+
+/// Character → code pairs taught by the span itself: when its glyph count
+/// matches its text, the n-th code draws the n-th character.
+fn learned_codes(page_text: &PageText<'_>, span: &TextSpan) -> Vec<(char, Vec<u8>)> {
+    let Ok(records) = select_span_records(page_text, span) else {
+        return Vec::new();
+    };
+    let code_len = page_text.decoders[records[0].font_id].code_len().max(1);
+    let codes: Vec<Vec<u8>> = records
+        .iter()
+        .flat_map(|record| {
+            record
+                .codes
+                .chunks(code_len)
+                .map(<[u8]>::to_vec)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let all: Vec<char> = span.text.chars().collect();
+    let visible: Vec<char> = span.text.chars().filter(|c| !c.is_whitespace()).collect();
+    let chars = if codes.len() == all.len() {
+        all
+    } else if codes.len() == visible.len() {
+        visible
+    } else {
+        return Vec::new();
+    };
+    chars.into_iter().zip(codes).collect()
+}
+
+/// The state changes a quote show operator makes before drawing: `'` is
+/// `T*`; `aw ac (s) "` is `aw Tw ac Tc T*`. Empty for Tj/TJ.
+fn quote_side_effects(operation: &lopdf::content::Operation) -> Vec<lopdf::content::Operation> {
+    use lopdf::content::Operation;
+    match operation.operator.as_str() {
+        "'" => vec![Operation::new("T*", vec![])],
+        "\"" if operation.operands.len() >= 3 => vec![
+            Operation::new("Tw", vec![operation.operands[0].clone()]),
+            Operation::new("Tc", vec![operation.operands[1].clone()]),
+            Operation::new("T*", vec![]),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// A quote operator turned into the Tj that draws the same string.
+fn plain_show(operation: lopdf::content::Operation) -> lopdf::content::Operation {
+    match operation.operator.as_str() {
+        "'" | "\"" => lopdf::content::Operation::new(
+            "Tj",
+            operation.operands.into_iter().last().into_iter().collect(),
+        ),
+        _ => operation,
+    }
+}
+
+/// Keep `/ActualText` truthful after an edit. A marked-content section
+/// (`BDC` with an inline property dict) that covers only the span's show
+/// operators, including the first, now says `new_text`; one that also
+/// covers other text, or only operators the edit removed, loses its
+/// ActualText so readers fall back to the visible glyphs.
+fn refresh_actual_text(
+    operations: &mut [lopdf::content::Operation],
+    selected: &std::collections::HashSet<usize>,
+    first_selected: usize,
+    new_text: &str,
+) {
+    use lopdf::Object;
+    let is_show = |operator: &str| matches!(operator, "Tj" | "TJ" | "'" | "\"");
+    let mut stack: Vec<usize> = Vec::new();
+    let mut sections: Vec<(usize, usize)> = Vec::new();
+    for (index, operation) in operations.iter().enumerate() {
+        match operation.operator.as_str() {
+            "BDC" | "BMC" => stack.push(index),
+            "EMC" => {
+                if let Some(start) = stack.pop() {
+                    sections.push((start, index));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (start, end) in sections {
+        let shows: Vec<usize> = (start + 1..end)
+            .filter(|index| is_show(&operations[*index].operator))
+            .collect();
+        if !shows.iter().any(|index| selected.contains(index)) {
+            continue;
+        }
+        let only_span = shows.iter().all(|index| selected.contains(index));
+        let covers_first = shows.contains(&first_selected);
+        let operation = &mut operations[start];
+        if operation.operator != "BDC" {
+            continue;
+        }
+        let Some(Object::Dictionary(properties)) = operation.operands.get_mut(1) else {
+            continue;
+        };
+        if !properties.has(b"ActualText") {
+            continue;
+        }
+        if only_span && covers_first {
+            properties.set("ActualText", pdf_text_string(new_text));
+        } else {
+            properties.remove(b"ActualText");
+        }
+    }
+}
+
+/// A PDF text string: plain bytes for ASCII, UTF-16BE with a BOM otherwise.
+fn pdf_text_string(text: &str) -> lopdf::Object {
+    if text.is_ascii() {
+        lopdf::Object::string_literal(text.as_bytes().to_vec())
+    } else {
+        let mut bytes = vec![0xfe, 0xff];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        lopdf::Object::String(bytes, lopdf::StringFormat::Hexadecimal)
+    }
+}
+
+/// After harumi re-subset the span's font, it may not have rewritten the
+/// span itself (it matches by text, which fails for runs split into one
+/// operator per glyph). Find the same span in harumi's output by font and
+/// first-glyph position, and write the new codes there directly. `None`
+/// when harumi already drew the new text or the codes cannot be found.
+pub(super) fn rewrite_relocated_span(
+    original: &lopdf::Document,
+    edited_bytes: &[u8],
+    page_index: usize,
+    span: &TextSpan,
+    new_text: &str,
+    layout: RewriteLayout,
+) -> Result<Option<Vec<u8>>> {
+    let Some(original_page) = original.get_pages().values().nth(page_index).copied() else {
+        return Ok(None);
+    };
+    let original_text = interpret_page(original, original_page);
+    let Ok(original_records) = select_span_records(&original_text, span) else {
+        return Ok(None);
+    };
+    let anchor = original_records[0].start;
+    let edited = lopdf::Document::load_mem(edited_bytes)
+        .map_err(|error| FolioError::Other(format!("could not reopen re-subset PDF: {error}")))?;
+    let Some(edited_page) = edited.get_pages().values().nth(page_index).copied() else {
+        return Ok(None);
+    };
+    let edited_text = interpret_page(&edited, edited_page);
+    let Some(candidate) = edited_text
+        .records
+        .iter()
+        .filter(|record| {
+            matches!(record.source, ShowSource::Page(_))
+                && record.font_resource == span.font.resource
+                && distance(record.start, anchor) < 0.5
+        })
+        .min_by(|a, b| distance(a.start, anchor).total_cmp(&distance(b.start, anchor)))
+    else {
+        return Ok(None);
+    };
+    let ShowSource::Page(stream_index) = candidate.source else {
+        return Ok(None);
+    };
+    let mut relocated = span.clone();
+    relocated.id.stream_index = stream_index;
+    relocated.id.first_op_index = candidate.offset;
+    // harumi may already draw the new text at the span's place.
+    let mut drawn = relocated.clone();
+    drawn.text = new_text.to_owned();
+    if let Ok(records) = select_span_records(&edited_text, &drawn)
+        && comparable_text(&records.iter().map(|r| r.text.as_str()).collect::<String>())
+            == comparable_text(new_text)
+    {
+        return Ok(None);
+    }
+    let pieces =
+        encode_for_span(&edited, page_index, &relocated, new_text, layout).map_err(|missing| {
+            let missing: String = missing.into_iter().collect();
+            FolioError::Other(if missing.is_empty() {
+                format!("could not add the new text to font {}", span.font.base_font)
+            } else {
+                format!(
+                    "could not add the missing glyphs \"{missing}\" to font {}",
+                    span.font.base_font
+                )
+            })
+        })?;
+    rewrite_span_in_place(
+        edited_bytes,
+        Replacement::Pieces(pieces),
+        page_index,
+        &relocated,
+        new_text,
+        layout,
+    )
+    .map(Some)
+}
+
+/// After a re-subset that renumbered a font's glyph codes, give every glyph
+/// that already existed its original ToUnicode text again. harumi rebuilds
+/// the CMap from the font's own cmap table, which can disagree with what
+/// the producer wrote (Chrome maps its space glyph to U+000A), so without
+/// this, untouched lines in the same font would read differently.
+pub(super) fn restore_resubset_unicode(
+    original: &lopdf::Document,
+    edited_bytes: &[u8],
+    span: &TextSpan,
+) -> Result<Vec<u8>> {
+    use lopdf::Object;
+    use std::collections::{HashMap, HashSet};
+
+    let mut edited = lopdf::Document::load_mem(edited_bytes)
+        .map_err(|error| FolioError::Other(format!("could not reopen re-subset PDF: {error}")))?;
+    // ToUnicode stream id → (new code → original text); None marks a conflict.
+    let mut fixes: HashMap<lopdf::ObjectId, HashMap<u32, Option<String>>> = HashMap::new();
+    let original_pages = original.get_pages().values().copied().collect::<Vec<_>>();
+    let edited_pages = edited.get_pages().values().copied().collect::<Vec<_>>();
+    for (page_index, (old_page, new_page)) in original_pages.iter().zip(&edited_pages).enumerate() {
+        let old_text = interpret_page(original, *old_page);
+        let new_text = interpret_page(&edited, *new_page);
+        let skip: HashSet<usize> = if page_index == span.id.page {
+            select_span_records(&old_text, span)
+                .map(|records| records.iter().map(|record| record.offset).collect())
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
+        for old in old_text.records.iter().filter(|record| {
+            record.font_resource == span.font.resource
+                && matches!(record.source, ShowSource::Page(_))
+                && !skip.contains(&record.offset)
+        }) {
+            let old_decoder = &old_text.decoders[old.font_id];
+            if old_decoder.code_len() != 2 {
+                continue;
+            }
+            let Some(new) = new_text.records.iter().find(|record| {
+                record.font_resource == old.font_resource
+                    && record.source == old.source
+                    && record.codes.len() == old.codes.len()
+                    && distance(record.start, old.start) < 0.1
+            }) else {
+                continue;
+            };
+            let Some(cmap_id) = new_text.fonts[new.font_id]
+                .get(b"ToUnicode")
+                .ok()
+                .and_then(|object| object.as_reference().ok())
+            else {
+                continue;
+            };
+            let new_decoder = &new_text.decoders[new.font_id];
+            let entry = fixes.entry(cmap_id).or_default();
+            for (old_code, new_code) in old.codes.chunks(2).zip(new.codes.chunks(2)) {
+                let old_unicode = old_decoder.decode(old_code);
+                if old_unicode.is_empty() || new_decoder.decode(new_code) == old_unicode {
+                    continue;
+                }
+                let key = u32::from(new_code[0]) << 8 | u32::from(new_code[1]);
+                match entry.get(&key) {
+                    Some(Some(existing)) if *existing != old_unicode => {
+                        entry.insert(key, None);
+                    }
+                    Some(_) => {}
+                    None => {
+                        entry.insert(key, Some(old_unicode));
+                    }
+                }
+            }
+        }
+    }
+    let mut changed = false;
+    for (cmap_id, codes) in fixes {
+        let Some(Ok(stream)) = edited
+            .get_object_mut(cmap_id)
+            .map(Object::as_stream_mut)
+            .ok()
+        else {
+            continue;
+        };
+        let Ok(data) = stream.decompressed_content() else {
+            continue;
+        };
+        let mut text = String::from_utf8_lossy(&data).into_owned();
+        let mut stream_changed = false;
+        for (code, unicode) in codes {
+            let Some(unicode) = unicode else { continue };
+            let destination: String = unicode
+                .encode_utf16()
+                .map(|unit| format!("{unit:04X}"))
+                .collect();
+            let source = format!("<{code:04X}> <");
+            let mut replaced = String::with_capacity(text.len());
+            let mut found = false;
+            for line in text.split_inclusive('\n') {
+                if !found && line.to_ascii_uppercase().starts_with(&source) {
+                    let ending = if line.ends_with('\n') { "\n" } else { "" };
+                    replaced.push_str(&format!("{source}{destination}>{ending}"));
+                    found = true;
+                } else {
+                    replaced.push_str(line);
+                }
+            }
+            if found {
+                text = replaced;
+                stream_changed = true;
+            }
+        }
+        if stream_changed {
+            stream.set_plain_content(text.into_bytes());
+            stream.dict.remove(b"Filter");
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(edited_bytes.to_vec());
+    }
+    let mut output = Vec::new();
+    edited.save_to(&mut output).map_err(|error| {
+        FolioError::Other(format!("could not save restored ToUnicode: {error}"))
+    })?;
+    Ok(output)
+}
+
+/// A copy of the PDF in which the ToUnicode entries of `resource`'s font
+/// (on `page_index`) that map a code to a control character map it to a
+/// space instead, or None when there are none.
+pub(super) fn spaced_control_mappings(
+    bytes: &[u8],
+    page_index: usize,
+    resource: &str,
+) -> Result<Option<Vec<u8>>> {
+    use lopdf::Object;
+
+    let mut pdf = lopdf::Document::load_mem(bytes)
+        .map_err(|error| FolioError::Other(format!("could not reopen PDF: {error}")))?;
+    let Some(page_id) = pdf.get_pages().values().nth(page_index).copied() else {
+        return Ok(None);
+    };
+    let Some(cmap_id) = page_font_dict(&pdf, page_id, resource)
+        .and_then(|font| font.get(b"ToUnicode").ok())
+        .and_then(|object| object.as_reference().ok())
+    else {
+        return Ok(None);
+    };
+    let Some(Ok(stream)) = pdf.get_object_mut(cmap_id).map(Object::as_stream_mut).ok() else {
+        return Ok(None);
+    };
+    let Ok(data) = stream.decompressed_content() else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(&data).into_owned();
+    let mut changed = false;
+    let mut output = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_end();
+        // bfchar line: <src> <dst>, with a single UTF-16 control unit.
+        let parts = trimmed.split_whitespace().collect::<Vec<_>>();
+        if parts.len() == 2
+            && parts[0].starts_with('<')
+            && parts[1].len() == 6
+            && parts[1].starts_with('<')
+            && parts[1].ends_with('>')
+            && u32::from_str_radix(&parts[1][1..5], 16).is_ok_and(|unit| unit < 0x20)
+        {
+            output.push_str(&format!("{} <0020>", parts[0]));
+            output.push_str(&line[trimmed.len()..]);
+            changed = true;
+        } else {
+            output.push_str(line);
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    stream.set_plain_content(output.into_bytes());
+    stream.dict.remove(b"Filter");
+    let mut saved = Vec::new();
+    pdf.save_to(&mut saved).map_err(|error| {
+        FolioError::Other(format!("could not prepare font for re-subsetting: {error}"))
+    })?;
+    Ok(Some(saved))
 }

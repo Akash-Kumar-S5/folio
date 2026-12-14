@@ -114,8 +114,8 @@ pub fn run_tool_blocking(
             })
         }
         ToolJobParams::PdfToImages { format, scale } => {
-            let files = convert::pdf_to_images(first, format, scale, &output)
-                .map_err(|e| e.to_string())?;
+            let files =
+                convert::pdf_to_images(first, format, scale, &output).map_err(|e| e.to_string())?;
             let count = files.len();
             let noun = if count == 1 { "image" } else { "images" };
             Ok(ToolRunResult {
@@ -190,10 +190,7 @@ mod tests {
             default_output_for(ToolKind::PdfToWord, &pdf),
             Some(PathBuf::from("/tmp/docs/report.docx"))
         );
-        let imgs = vec![
-            PathBuf::from("/tmp/a.png"),
-            PathBuf::from("/tmp/b.png"),
-        ];
+        let imgs = vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.png")];
         assert_eq!(
             default_output_for(ToolKind::PngToPdf, &imgs),
             Some(PathBuf::from("/tmp/a-combined.pdf"))

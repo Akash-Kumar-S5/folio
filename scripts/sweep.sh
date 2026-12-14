@@ -11,14 +11,22 @@ REPORT_PATH="$ROOT/scripts/sweep_report.md"
 EDITCHECK_BIN="$ROOT/target/tmp/editcheck"
 SWEEP_BIN="$ROOT/target/debug/examples/sweep"
 
+REPORT_ONLY=0
+if [[ "${1:-}" == "--report-only" ]]; then
+  REPORT_ONLY=1
+  shift
+fi
+
 mkdir -p "$OUT_DIR"
 
-echo "[sweep] Building folio-core example 'sweep'..."
-cargo build -p folio-core --example sweep
+if [[ "$REPORT_ONLY" -eq 0 ]]; then
+  echo "[sweep] Building folio-core example 'sweep'..."
+  cargo build -p folio-core --example sweep
 
-if [[ ! -x "$EDITCHECK_BIN" || "$ROOT/scripts/editcheck.swift" -nt "$EDITCHECK_BIN" ]]; then
-  echo "[sweep] Compiling scripts/editcheck.swift -> $EDITCHECK_BIN..."
-  swiftc -O "$ROOT/scripts/editcheck.swift" -o "$EDITCHECK_BIN"
+  if [[ ! -x "$EDITCHECK_BIN" || "$ROOT/scripts/editcheck.swift" -nt "$EDITCHECK_BIN" ]]; then
+    echo "[sweep] Compiling scripts/editcheck.swift -> $EDITCHECK_BIN..."
+    swiftc -O "$ROOT/scripts/editcheck.swift" -o "$EDITCHECK_BIN"
+  fi
 fi
 
 PDF_LIST=()
@@ -39,14 +47,18 @@ else
   fi
 fi
 
-if [[ ${#PDF_LIST[@]} -eq 0 ]]; then
+if [[ "$REPORT_ONLY" -eq 0 && ${#PDF_LIST[@]} -eq 0 ]]; then
   echo "[sweep] No PDF files found to test." >&2
   exit 1
 fi
 
-echo "[sweep] Running sweep over ${#PDF_LIST[@]} PDF(s)..."
+if [[ "$REPORT_ONLY" -eq 1 ]]; then
+  echo "[sweep] Regenerating report from $OUT_DIR/results.json..."
+else
+  echo "[sweep] Running sweep over ${#PDF_LIST[@]} PDF(s)..."
+fi
 
-python3 -I - "$ROOT" "$SWEEP_BIN" "$EDITCHECK_BIN" "$OUT_DIR" "$REPORT_PATH" "${PDF_LIST[@]}" <<'PY'
+python3 -I - "$ROOT" "$SWEEP_BIN" "$EDITCHECK_BIN" "$OUT_DIR" "$REPORT_PATH" "$REPORT_ONLY" "${PDF_LIST[@]}" <<'PY'
 import concurrent.futures
 import datetime
 import json
@@ -54,6 +66,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter, defaultdict
 from pathlib import Path
 
 root = Path(sys.argv[1])
@@ -61,7 +74,8 @@ sweep_bin = sys.argv[2]
 editcheck_bin = sys.argv[3]
 out_dir = Path(sys.argv[4])
 report_path = Path(sys.argv[5])
-pdf_paths = [Path(p) for p in sys.argv[6:]]
+report_only = sys.argv[6] == "1"
+pdf_paths = [Path(p) for p in sys.argv[7:]]
 
 ASCII_NEW_POOL = list("QZXJKWV789?&@#0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
 TYPO_NEW_POOL = ["—", "’", "€", "–", "“", "”"]
@@ -194,59 +208,30 @@ def run_cmd(cmd: list[str], timeout_s: int = 45) -> tuple[int, str, str]:
         return 124, "", f"command timed out after {timeout_s}s: {' '.join(cmd[:3])}"
 
 
-tasks = []
-pdf_meta: dict[str, dict] = {}
+def build_tasks():
+    tasks = []
+    pdf_meta: dict[str, dict] = {}
 
-for pdf in pdf_paths:
-    pdf_rel = rel_path(pdf)
-    rc, stdout, stderr = run_cmd([sweep_bin, "list", str(pdf)])
-    try:
-        list_data = json.loads(stdout)
-    except json.JSONDecodeError:
-        list_data = {"ok": False, "error": f"invalid JSON from sweep list (rc={rc}): {stderr.strip() or stdout.strip()}"}
+    for pdf in pdf_paths:
+        pdf_rel = rel_path(pdf)
+        rc, stdout, stderr = run_cmd([sweep_bin, "list", str(pdf)])
+        try:
+            list_data = json.loads(stdout)
+        except json.JSONDecodeError:
+            list_data = {"ok": False, "error": f"invalid JSON from sweep list (rc={rc}): {stderr.strip() or stdout.strip()}"}
 
-    if not list_data.get("ok"):
-        err = list_data.get("error", "unknown error")
-        pdf_meta[pdf_rel] = {"pages": 0, "spans": 0, "error": err}
-        tasks.append({
-            "seq": len(tasks),
-            "kind": "static_fail",
-            "result": {
-                "pdf": pdf_rel,
-                "page": "-",
-                "span_index": "-",
-                "font": "-",
-                "case": "list",
-                "old_text": "",
-                "new_text": "",
-                "status": "FAIL",
-                "outcome_summary": "-",
-                "check_a": False,
-                "check_b": False,
-                "check_c": False,
-                "check_d": False,
-                "reason": err,
-                "detail": list_data,
-            },
-        })
-        continue
-
-    pages = list_data.get("pages", [])
-    pdf_span_count = sum(len(p.get("spans", [])) for p in pages)
-    pdf_meta[pdf_rel] = {"pages": len(pages), "spans": pdf_span_count, "error": None}
-
-    for page_obj in pages:
-        page_idx = page_obj["page"]
-        if page_obj.get("error"):
+        if not list_data.get("ok"):
+            err = list_data.get("error", "unknown error")
+            pdf_meta[pdf_rel] = {"pages": 0, "spans": 0, "error": err}
             tasks.append({
                 "seq": len(tasks),
                 "kind": "static_fail",
                 "result": {
                     "pdf": pdf_rel,
-                    "page": page_idx,
+                    "page": "-",
                     "span_index": "-",
                     "font": "-",
-                    "case": "text_spans",
+                    "case": "list",
                     "old_text": "",
                     "new_text": "",
                     "status": "FAIL",
@@ -255,63 +240,94 @@ for pdf in pdf_paths:
                     "check_b": False,
                     "check_c": False,
                     "check_d": False,
-                    "reason": page_obj["error"],
-                    "detail": page_obj,
+                    "reason": err,
+                    "detail": list_data,
                 },
             })
             continue
 
-        spans = page_obj.get("spans", [])
-        for span in spans:
-            s_idx = span["index"]
-            old_text = span["text"]
-            font_info = span["font"]
-            font_label = f"/{font_info['resource']} {font_info['base_font']} ({font_info['kind']}, {span['size']:.1f}pt)"
-            other_texts = [sp["text"] for sp in spans if sp["index"] != s_idx]
+        pages = list_data.get("pages", [])
+        pdf_span_count = sum(len(p.get("spans", [])) for p in pages)
+        pdf_meta[pdf_rel] = {"pages": len(pages), "spans": pdf_span_count, "error": None}
 
-            cases = [
-                ("a_reorder", make_reorder(old_text, other_texts)),
-                ("b_new_chars", make_new_chars(old_text, other_texts)),
-                ("c_shorter", make_shorter(old_text, other_texts)),
-                ("d_longer", make_longer(old_text, other_texts)),
-            ]
+        for page_obj in pages:
+            page_idx = page_obj["page"]
+            if page_obj.get("error"):
+                tasks.append({
+                    "seq": len(tasks),
+                    "kind": "static_fail",
+                    "result": {
+                        "pdf": pdf_rel,
+                        "page": page_idx,
+                        "span_index": "-",
+                        "font": "-",
+                        "case": "text_spans",
+                        "old_text": "",
+                        "new_text": "",
+                        "status": "FAIL",
+                        "outcome_summary": "-",
+                        "check_a": False,
+                        "check_b": False,
+                        "check_c": False,
+                        "check_d": False,
+                        "reason": page_obj["error"],
+                        "detail": page_obj,
+                    },
+                })
+                continue
 
-            for case_name, (new_text, skip_reason) in cases:
-                if new_text is None:
-                    tasks.append({
-                        "seq": len(tasks),
-                        "kind": "static_skip",
-                        "result": {
-                            "pdf": pdf_rel,
+            spans = page_obj.get("spans", [])
+            for span in spans:
+                s_idx = span["index"]
+                old_text = span["text"]
+                font_info = span["font"]
+                font_label = f"/{font_info['resource']} {font_info['base_font']} ({font_info['kind']}, {span['size']:.1f}pt)"
+                other_texts = [sp["text"] for sp in spans if sp["index"] != s_idx]
+
+                cases = [
+                    ("a_reorder", make_reorder(old_text, other_texts)),
+                    ("b_new_chars", make_new_chars(old_text, other_texts)),
+                    ("c_shorter", make_shorter(old_text, other_texts)),
+                    ("d_longer", make_longer(old_text, other_texts)),
+                ]
+
+                for case_name, (new_text, skip_reason) in cases:
+                    if new_text is None:
+                        tasks.append({
+                            "seq": len(tasks),
+                            "kind": "static_skip",
+                            "result": {
+                                "pdf": pdf_rel,
+                                "page": page_idx,
+                                "span_index": s_idx,
+                                "font": font_label,
+                                "case": case_name,
+                                "old_text": old_text,
+                                "new_text": "",
+                                "status": "SKIP",
+                                "outcome_summary": "-",
+                                "check_a": None,
+                                "check_b": None,
+                                "check_c": None,
+                                "check_d": None,
+                                "reason": skip_reason or "skipped",
+                                "detail": {},
+                            },
+                        })
+                    else:
+                        tasks.append({
+                            "seq": len(tasks),
+                            "kind": "run",
+                            "pdf": pdf,
+                            "pdf_rel": pdf_rel,
                             "page": page_idx,
                             "span_index": s_idx,
-                            "font": font_label,
+                            "font_label": font_label,
                             "case": case_name,
                             "old_text": old_text,
-                            "new_text": "",
-                            "status": "SKIP",
-                            "outcome_summary": "-",
-                            "check_a": None,
-                            "check_b": None,
-                            "check_c": None,
-                            "check_d": None,
-                            "reason": skip_reason or "skipped",
-                            "detail": {},
-                        },
-                    })
-                else:
-                    tasks.append({
-                        "seq": len(tasks),
-                        "kind": "run",
-                        "pdf": pdf,
-                        "pdf_rel": pdf_rel,
-                        "page": page_idx,
-                        "span_index": s_idx,
-                        "font_label": font_label,
-                        "case": case_name,
-                        "old_text": old_text,
-                        "new_text": new_text,
-                    })
+                            "new_text": new_text,
+                        })
+    return tasks, pdf_meta
 
 
 def execute_task(task: dict) -> tuple[int, dict]:
@@ -464,55 +480,131 @@ def execute_task(task: dict) -> tuple[int, dict]:
     }
 
 
-total_tasks = len(tasks)
-print(f"[sweep] Executing {total_tasks} case(s) with {MAX_WORKERS} worker(s)...", flush=True)
-ordered: list[dict | None] = [None] * total_tasks
-done_count = 0
-
-with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-    futs = [pool.submit(execute_task, t) for t in tasks]
-    for fut in concurrent.futures.as_completed(futs):
-        seq, res = fut.result()
-        ordered[seq] = res
-        done_count += 1
-        if done_count % 50 == 0 or done_count == total_tasks:
-            print(f"[sweep] Progress: {done_count}/{total_tasks}", flush=True)
-
-results = [r for r in ordered if r is not None]
-
-pdf_summaries = []
-total_spans = 0
-for pdf in pdf_paths:
-    pdf_rel = rel_path(pdf)
-    meta = pdf_meta[pdf_rel]
-    total_spans += meta["spans"]
-    rows = [r for r in results if r["pdf"] == pdf_rel]
-    pdf_summaries.append({
-        "pdf": pdf_rel,
-        "pages": meta["pages"],
-        "spans": meta["spans"],
-        "pass": sum(1 for r in rows if r["status"] == "PASS"),
-        "fail": sum(1 for r in rows if r["status"] == "FAIL"),
-        "skip": sum(1 for r in rows if r["status"] == "SKIP"),
-        "error": meta["error"],
-    })
-
 json_out = out_dir / "results.json"
-json_out.write_text(json.dumps({"summaries": pdf_summaries, "results": results}, indent=2, ensure_ascii=False))
+prev_json_out = out_dir / "results.prev.json"
 
+if report_only:
+    if not json_out.exists():
+        raise SystemExit(f"missing {json_out} for --report-only")
+    saved = json.loads(json_out.read_text())
+    pdf_summaries = saved["summaries"]
+    results = saved["results"]
+    if not pdf_paths:
+        pdf_paths = [root / s["pdf"] for s in pdf_summaries]
+else:
+    tasks, pdf_meta = build_tasks()
+    total_tasks = len(tasks)
+    print(f"[sweep] Executing {total_tasks} case(s) with {MAX_WORKERS} worker(s)...", flush=True)
+    ordered: list[dict | None] = [None] * total_tasks
+    done_count = 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        futs = [pool.submit(execute_task, t) for t in tasks]
+        for fut in concurrent.futures.as_completed(futs):
+            seq, res = fut.result()
+            ordered[seq] = res
+            done_count += 1
+            if done_count % 50 == 0 or done_count == total_tasks:
+                print(f"[sweep] Progress: {done_count}/{total_tasks}", flush=True)
+
+    results = [r for r in ordered if r is not None]
+
+    pdf_summaries = []
+    for pdf in pdf_paths:
+        pdf_rel = rel_path(pdf)
+        meta = pdf_meta[pdf_rel]
+        rows = [r for r in results if r["pdf"] == pdf_rel]
+        pdf_summaries.append({
+            "pdf": pdf_rel,
+            "pages": meta["pages"],
+            "spans": meta["spans"],
+            "pass": sum(1 for r in rows if r["status"] == "PASS"),
+            "fail": sum(1 for r in rows if r["status"] == "FAIL"),
+            "skip": sum(1 for r in rows if r["status"] == "SKIP"),
+            "error": meta["error"],
+        })
+
+    if json_out.exists():
+        prev_json_out.write_text(json_out.read_text())
+    json_out.write_text(json.dumps({"summaries": pdf_summaries, "results": results}, indent=2, ensure_ascii=False))
+
+total_spans = sum(s["spans"] for s in pdf_summaries)
 total_pass = sum(1 for r in results if r["status"] == "PASS")
 total_fail = sum(1 for r in results if r["status"] == "FAIL")
 total_skip = sum(1 for r in results if r["status"] == "SKIP")
+
+
+def classify_and_normalize_reason(r: dict) -> tuple[str, str]:
+    reason = r.get("reason") or ""
+    if r.get("outcome_summary") == "edit_err":
+        norm = reason
+        norm = re.sub(r'for "(?:\\.|[^"])*"', 'for "<text>"', norm)
+        norm = re.sub(r'selected text "(?:\\.|[^"])*"', 'selected text "<text>"', norm)
+        norm = re.sub(r'\(mapped "(?:\\.|[^"])*"\)', '(mapped "<text>")', norm)
+        norm = re.sub(r'missing glyphs "(?:\\.|[^"])*" to font \S+', 'missing glyphs "<chars>" to font <font>', norm)
+        norm = re.sub(r"char '[^']*'", "char '<ch>'", norm)
+        norm = re.sub(r"character '[^']*'", "character '<ch>'", norm)
+        norm = re.sub(r"glyph name for '[^']*'", "glyph name for '<ch>'", norm)
+        norm = re.sub(r"font '[^']*'", "font '<font>'", norm)
+        norm = re.sub(r"\(\d+ identical occurrences\)", "(<N> identical occurrences)", norm)
+        norm = re.sub(r"\(\d+ matches\)", "(<N> matches)", norm)
+        return "ENGINE", norm
+    norm = reason
+    norm = re.sub(r"\b\d+ pixels changed outside", "<N> pixels changed outside", norm)
+    norm = re.sub(r'missing ink for characters: \[[^\]]*\]', 'missing ink for characters: [<chars>]', norm)
+    norm = re.sub(r"page \d+", "page <P>", norm)
+    return "CHECKER", norm
+
+
+def fmt_example(r: dict) -> str:
+    pdf_short = r["pdf"].split("/")[-1]
+    return (
+        f"`{pdf_short}` p{r['page']} s{r['span_index']} `{r['case']}` "
+        f"(`{md_escape(r['old_text'], 20)}` -> `{md_escape(r['new_text'], 20)}`)"
+    )
+
 
 now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 lines: list[str] = []
 lines.append("# Folio Text-Edit QA Sweep Report")
 lines.append("")
 lines.append(f"- **Generated**: {now}")
-lines.append(f"- **PDFs scanned**: {len(pdf_paths)}")
+lines.append(f"- **PDFs scanned**: {len(pdf_summaries)}")
 lines.append(f"- **Total spans**: {total_spans}")
 lines.append(f"- **Total cases**: {len(results)} (`PASS`: {total_pass}, `FAIL`: {total_fail}, `SKIP`: {total_skip})")
 lines.append("")
+
+if prev_json_out.exists():
+    try:
+        prev_data = json.loads(prev_json_out.read_text())
+        prev_results = prev_data.get("results", [])
+
+        def scope_counts(rows, prefix=None):
+            sub = [r for r in rows if prefix is None or r["pdf"].startswith(prefix)]
+            return (
+                sum(1 for r in sub if r["status"] == "PASS"),
+                sum(1 for r in sub if r["status"] == "FAIL"),
+                sum(1 for r in sub if r["status"] == "SKIP"),
+            )
+
+        lines.append("## Comparison vs Previous Run")
+        lines.append("")
+        lines.append("| Scope | Previous | Current | Delta |")
+        lines.append("|---|---|---|---|")
+        for label, pref in [
+            ("`fixtures/fonts/`", "fixtures/fonts/"),
+            ("`fixtures/realworld/`", "fixtures/realworld/"),
+            ("**All PDFs**", None),
+        ]:
+            pp, pf, ps = scope_counts(prev_results, pref)
+            cp, cf, cs = scope_counts(results, pref)
+            dp, df = cp - pp, cf - pf
+            lines.append(
+                f"| {label} | {pp} PASS / {pf} FAIL / {ps} SKIP | **{cp} PASS / {cf} FAIL / {cs} SKIP** | {dp:+d} PASS / {df:+d} FAIL |"
+            )
+        lines.append("")
+    except Exception:
+        pass
 
 lines.append("## Per-PDF Summary")
 lines.append("")
@@ -532,6 +624,74 @@ for cname in ["a_reorder", "b_new_chars", "c_shorter", "d_longer"]:
     cf = sum(1 for r in c_rows if r["status"] == "FAIL")
     cs = sum(1 for r in c_rows if r["status"] == "SKIP")
     lines.append(f"| `{cname}` | {cp} | {cf} | {cs} |")
+lines.append("")
+
+fails = [r for r in results if r["status"] == "FAIL"]
+engine_fails = [r for r in fails if r.get("outcome_summary") == "edit_err"]
+checker_fails = [r for r in fails if r.get("outcome_summary") != "edit_err"]
+
+reason_groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
+per_pdf_reason_counts: dict[str, Counter] = defaultdict(Counter)
+per_pdf_reason_examples: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
+
+for r in fails:
+    src, norm = classify_and_normalize_reason(r)
+    reason_groups[(src, norm)].append(r)
+    per_pdf_reason_counts[r["pdf"]][(src, norm)] += 1
+    if len(per_pdf_reason_examples[(r["pdf"], src, norm)]) < 2:
+        per_pdf_reason_examples[(r["pdf"], src, norm)].append(r)
+
+lines.append("## Failure Reasons")
+lines.append("")
+lines.append(
+    f"- **Total FAILs**: {len(fails)} — **ENGINE errors (`edit_span` returned `Err`)**: {len(engine_fails)}; "
+    f"**CHECKER-side reasons (`editcheck.swift` / post-edit check failed after `edit_span` returned `Ok`)**: {len(checker_fails)}"
+)
+lines.append("")
+
+lines.append("### Top 3 Failure Reasons (with 2 examples each)")
+lines.append("")
+lines.append("| Rank | Source | Normalized Reason | FAILs | Example 1 | Example 2 |")
+lines.append("|---:|---|---|---:|---|---|")
+top3 = sorted(reason_groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:3]
+for rank, ((src, norm), rows) in enumerate(top3, 1):
+    ex1 = fmt_example(rows[0]) if len(rows) >= 1 else "-"
+    ex2 = fmt_example(rows[1]) if len(rows) >= 2 else "-"
+    lines.append(f"| {rank} | `{src}` | `{md_escape(norm, 120)}` | {len(rows)} | {ex1} | {ex2} |")
+lines.append("")
+
+for section_title, target_src in [
+    ("Distinct Normalized Reasons — ENGINE Errors (`edit_span` returned `Err`)", "ENGINE"),
+    ("Distinct Normalized Reasons — CHECKER-Side Reasons (`editcheck.swift` / post-edit check failed)", "CHECKER"),
+]:
+    lines.append(f"### {section_title}")
+    lines.append("")
+    lines.append("| Normalized Reason | FAILs | PDFs (count) | Examples (up to 2) |")
+    lines.append("|---|---:|---|---|")
+    subset = [(norm, rows) for (src, norm), rows in reason_groups.items() if src == target_src]
+    subset.sort(key=lambda kv: (-len(kv[1]), kv[0]))
+    if not subset:
+        lines.append("| _None_ | 0 | - | - |")
+    else:
+        for norm, rows in subset:
+            pdf_c = Counter(r["pdf"].split("/")[-1] for r in rows)
+            pdf_str = ", ".join(f"`{k}` ({v})" for k, v in pdf_c.most_common())
+            exs = "; ".join(fmt_example(r) for r in rows[:2])
+            lines.append(f"| `{md_escape(norm, 120)}` | {len(rows)} | {md_escape(pdf_str, 120)} | {exs} |")
+    lines.append("")
+
+lines.append("### Failure Reasons Per PDF")
+lines.append("")
+lines.append("| PDF | Source | Normalized Reason | FAILs | Examples (up to 2) |")
+lines.append("|---|---|---|---:|---|")
+for s in pdf_summaries:
+    pdf_rel = s["pdf"]
+    counts = per_pdf_reason_counts.get(pdf_rel)
+    if not counts:
+        continue
+    for (src, norm), cnt in counts.most_common():
+        exs = "; ".join(fmt_example(r) for r in per_pdf_reason_examples[(pdf_rel, src, norm)])
+        lines.append(f"| `{pdf_rel}` | `{src}` | `{md_escape(norm, 110)}` | {cnt} | {exs} |")
 lines.append("")
 
 lines.append("## Full Pass/Fail Table")

@@ -49,19 +49,23 @@ fn assert_balanced(operations: &[Operation], path: &Path, page: usize) {
             _ => {}
         }
     }
-    assert_eq!(graphics, 0, "{} page {page}: unbalanced q/Q", path.display());
+    assert_eq!(
+        graphics,
+        0,
+        "{} page {page}: unbalanced q/Q",
+        path.display()
+    );
     assert_eq!(text, 0, "{} page {page}: unbalanced BT/ET", path.display());
 }
 
 fn operation_offset_index(data: &[u8], wanted: usize) -> Option<usize> {
     const OPERATORS: &[&[u8]] = &[
-        b"w", b"J", b"j", b"M", b"d", b"ri", b"i", b"gs", b"q", b"Q", b"cm",
-        b"m", b"l", b"c", b"v", b"y", b"h", b"re", b"S", b"s", b"f", b"F", b"f*",
-        b"B", b"B*", b"b", b"b*", b"n", b"W", b"W*", b"BT", b"ET", b"Tc", b"Tw",
-        b"Tz", b"TL", b"Tf", b"Tr", b"Ts", b"Td", b"TD", b"Tm", b"T*", b"Tj",
-        b"TJ", b"'", b"\"", b"d0", b"d1", b"CS", b"cs", b"SC", b"SCN", b"sc",
-        b"scn", b"G", b"g", b"RG", b"rg", b"K", b"k", b"sh", b"BI", b"ID", b"EI",
-        b"Do", b"MP", b"DP", b"BMC", b"BDC", b"EMC", b"BX", b"EX",
+        b"w", b"J", b"j", b"M", b"d", b"ri", b"i", b"gs", b"q", b"Q", b"cm", b"m", b"l", b"c",
+        b"v", b"y", b"h", b"re", b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"n",
+        b"W", b"W*", b"BT", b"ET", b"Tc", b"Tw", b"Tz", b"TL", b"Tf", b"Tr", b"Ts", b"Td", b"TD",
+        b"Tm", b"T*", b"Tj", b"TJ", b"'", b"\"", b"d0", b"d1", b"CS", b"cs", b"SC", b"SCN", b"sc",
+        b"scn", b"G", b"g", b"RG", b"rg", b"K", b"k", b"sh", b"BI", b"ID", b"EI", b"Do", b"MP",
+        b"DP", b"BMC", b"BDC", b"EMC", b"BX", b"EX",
     ];
     let mut offsets = Vec::new();
     let mut index = 0;
@@ -127,12 +131,7 @@ fn is_delimiter(byte: u8) -> bool {
     byte.is_ascii_whitespace() || b"()<>[]{}/%".contains(&byte)
 }
 
-fn assert_edit_integrity(
-    before: &Document,
-    after: &Document,
-    span: &TextSpan,
-    path: &Path,
-) {
+fn assert_edit_integrity(before: &Document, after: &Document, span: &TextSpan, path: &Path) {
     let before_ops = page_ops(before, span.page);
     let after_ops = page_ops(after, span.page);
     assert_balanced(&after_ops, path, span.page);
@@ -164,8 +163,14 @@ fn assert_edit_integrity(
             original_operation
         );
     }
-    let original_ops = before_ops.iter().map(|op| op.operator.as_str()).collect::<Vec<_>>();
-    let edited_ops = after_ops.iter().map(|op| op.operator.as_str()).collect::<Vec<_>>();
+    let original_ops = before_ops
+        .iter()
+        .map(|op| op.operator.as_str())
+        .collect::<Vec<_>>();
+    let edited_ops = after_ops
+        .iter()
+        .map(|op| op.operator.as_str())
+        .collect::<Vec<_>>();
     for operator in ["q", "Q", "BT", "ET"] {
         assert!(
             edited_ops.iter().filter(|op| **op == operator).count()
@@ -198,7 +203,10 @@ fn assert_edit_integrity(
                     .unwrap()
                     .decompressed_content()
                     .unwrap();
-                lopdf::content::Content::decode(&prior).unwrap().operations.len()
+                lopdf::content::Content::decode(&prior)
+                    .unwrap()
+                    .operations
+                    .len()
             })
             .sum::<usize>();
         let target = operation_offset_index(&data, span.id.first_op_index)
@@ -239,7 +247,11 @@ fn every_font_and_realworld_span_round_trips_without_stream_damage() {
             for span in source.text_spans(page).unwrap() {
                 let mut replacement = span.text.chars().rev().collect::<String>();
                 if replacement.is_empty() {
-                    edit_errors.push(format!("{} p{page} {:?}: empty source span", path.display(), span.text));
+                    edit_errors.push(format!(
+                        "{} p{page} {:?}: empty source span",
+                        path.display(),
+                        span.text
+                    ));
                     continue;
                 }
                 let mut document = match PdfDocument::open_bytes(&bytes) {
@@ -253,7 +265,11 @@ fn every_font_and_realworld_span_round_trips_without_stream_damage() {
                     replacement.push(' ');
                 }
                 if let Err(error) = document.edit_span(&span.id, &replacement) {
-                    edit_errors.push(format!("{} p{page} {:?}: {error}", path.display(), span.text));
+                    edit_errors.push(format!(
+                        "{} p{page} {:?}: {error}",
+                        path.display(),
+                        span.text
+                    ));
                     continue;
                 }
                 let temp = std::env::temp_dir().join(format!(
@@ -263,8 +279,9 @@ fn every_font_and_realworld_span_round_trips_without_stream_damage() {
                 document.save(&temp).unwrap();
                 let saved = std::fs::read(&temp).unwrap();
                 let _ = std::fs::remove_file(&temp);
-                let reloaded = Document::load_mem(&saved)
-                    .unwrap_or_else(|error| panic!("{} saved PDF failed lopdf reload: {error}", path.display()));
+                let reloaded = Document::load_mem(&saved).unwrap_or_else(|error| {
+                    panic!("{} saved PDF failed lopdf reload: {error}", path.display())
+                });
                 assert_edit_integrity(&original, &reloaded, &span, &path);
                 edited_count += 1;
             }

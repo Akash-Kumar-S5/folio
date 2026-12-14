@@ -11,6 +11,16 @@ struct TestHost {
     editor: Entity<EditorView>,
 }
 
+struct TestFindBar;
+
+impl Render for TestFindBar {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .debug_selector(|| "test-find-bar".into())
+            .child("Find")
+    }
+}
+
 impl Render for TestHost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         self.editor.clone()
@@ -102,6 +112,107 @@ fn drag(
     draw(cx);
 }
 
+pub(crate) fn report_inline_typography(cx: &mut TestAppContext, root: &std::path::Path) {
+    for folder in ["fonts", "realworld"] {
+        let directory = root.join("fixtures").join(folder);
+        let mut files: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "pdf"))
+            .collect();
+        files.sort();
+        for path in files {
+            let label = format!("{}/{}", folder, path.file_name().unwrap().to_string_lossy());
+            let (editor, cx) = mount_file(cx, 1., path);
+            let spans = cx.update(|_, cx| {
+                editor
+                    .read(cx)
+                    .document
+                    .as_ref()
+                    .unwrap()
+                    .text_spans(0)
+                    .unwrap()
+            });
+            let runs = cx.update(|_, cx| {
+                editor
+                    .read(cx)
+                    .document
+                    .as_ref()
+                    .unwrap()
+                    .text_runs(0)
+                    .unwrap()
+            });
+            for (index, span) in spans.iter().enumerate() {
+                for zoom in [1., 2.] {
+                    cx.update(|window, cx| {
+                        editor.update(cx, |editor, cx| {
+                            editor.zoom = zoom;
+                            editor.text_edit = None;
+                            editor.begin_text(
+                                0,
+                                span.rect,
+                                span.text.clone(),
+                                span.size,
+                                Some(span.clone()),
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                        });
+                    });
+                    draw(cx);
+                    cx.update(|window, cx| {
+                        let editor = editor.read(cx);
+                        let edit = editor.text_edit.as_ref().unwrap();
+                        let fonts = cx.text_system().all_font_names();
+                        let font = super::canvas::inline_font(span, &fonts);
+                        let text = edit.input.read(cx).value().to_string();
+                        let match_type = if span.font.family == ".SFNS" || super::canvas::matching_family(&span.font.family, &fonts).is_some() { "matched" } else { "fallback" };
+                        if span.text.is_empty() || span.text.contains('\n') || text != span.text {
+                            for (line_index, part) in span.text.split('\n').enumerate() {
+                                let line = window.text_system().shape_line(
+                                    part.to_string().into(),
+                                    px(span.size * zoom),
+                                    &[gpui::TextRun { len: part.len(), font: font.clone(), ..Default::default() }],
+                                    None,
+                                );
+                                let matches: Vec<_> = runs.iter().filter(|run| {
+                                    !part.trim().is_empty()
+                                        && run.text.trim() == part.trim()
+                                        && run.rect.x < span.rect.x + span.rect.w + 2.
+                                        && run.rect.x + run.rect.w + 2. > span.rect.x
+                                        && run.rect.y < span.rect.y + span.rect.h + 2.
+                                        && run.rect.y + run.rect.h + 2. > span.rect.y
+                                }).collect();
+                                let target = if matches.len() == 1 { Some(matches[0].rect.w * zoom) } else { None };
+                                let width = f32::from(line.width);
+                                let error = target.filter(|width| *width > 0.).map(|target| format!("{:.2}", (width / target - 1.) * 100.)).unwrap_or_else(|| "-".into());
+                                println!("TYPOLINE\t{label}\t{index}\t{line_index}\t{zoom}\t{}\t{width:.3}\t{}\t{error}\t{match_type}\t{:?}\t{:?}\t{}", font.family, target.map(|w| format!("{w:.3}")).unwrap_or_else(|| "-".into()), part, text, matches.len());
+                            }
+                            println!("TYPO\t{label}\t{index}\t{zoom}\t{}\t-\t-\t{match_type} multiline/normalized; see line measurements\t{}", font.family, span.font.family);
+                            return;
+                        }
+                        let line = window.text_system().shape_line(
+                            text.clone().into(),
+                            px(span.size * zoom),
+                            &[gpui::TextRun { len: text.len(), font: font.clone(), ..Default::default() }],
+                            None,
+                        );
+                        let input = edit.input.read(cx);
+                        let bounds = input.text_bounds().unwrap();
+                        let line_height = input.line_height().unwrap();
+                        let baseline = bounds.top() + (line_height - line.ascent - line.descent) / 2. + line.ascent;
+                        let page_top = editor.page_origins[&0].get().origin.y;
+                        let baseline_error = f32::from(baseline - page_top) - span.baseline * zoom;
+                        let width_error = (f32::from(line.width) / (span.rect.w * zoom) - 1.) * 100.;
+                        println!("TYPO\t{label}\t{index}\t{zoom}\t{}\t{width_error:.2}\t{baseline_error:.2}\t{match_type}\t{}", font.family, span.font.family);
+                    });
+                }
+            }
+        }
+    }
+}
+
 fn annotations(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<Annotation> {
     cx.update(|_, cx| editor.read(cx).annotations.clone())
 }
@@ -187,6 +298,228 @@ fn drag_tools_at_200_percent(cx: &mut TestAppContext) {
     check_drag_tools(cx, 2.);
 }
 
+#[gpui::test]
+fn unchanged_normalized_span_does_not_modify_document(cx: &mut TestAppContext) {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/realworld/01-chrome-article.pdf");
+    let (editor, cx) = mount_file(cx, 1., path);
+    let original = cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            let original = editor.document.as_ref().unwrap().text_spans(0).unwrap()[0].clone();
+            let mut span = original.clone();
+            span.text.push_str("\nsecond line");
+            editor.begin_text(
+                0,
+                span.rect,
+                span.text.clone(),
+                span.size,
+                Some(span.clone()),
+                window,
+                cx,
+            );
+            assert_ne!(editor.text_edit.as_ref().unwrap().initial_text, span.text);
+            original
+        })
+    });
+    draw(cx);
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    cx.update(|_, cx| {
+        let editor = editor.read(cx);
+        assert!(editor.text_edit.is_none());
+        assert!(!editor.dirty);
+        assert!(editor.undo.is_empty());
+        assert_eq!(
+            editor.document.as_ref().unwrap().text_spans(0).unwrap()[0],
+            original
+        );
+    });
+}
+
+pub(crate) fn check_preview_mode_quartz(cx: &mut TestAppContext, root: &std::path::Path) {
+    let path = root.join("fixtures/fonts/quartz-mixed.pdf");
+    let (editor, cx) = mount_file(cx, 1., path);
+    let span = cx.update(|_, cx| {
+        editor
+            .read(cx)
+            .document
+            .as_ref()
+            .unwrap()
+            .text_spans(0)
+            .unwrap()[1]
+            .clone()
+    });
+    let position = page_point(
+        &editor,
+        cx,
+        span.rect.x + span.rect.w / 2.,
+        span.rect.y + span.rect.h / 2.,
+    );
+    click_at(cx, position);
+    let (mode, has_fonts) = cx.update(|_, cx| {
+        (
+            editor.read(cx).text_edit.as_ref().unwrap().preview_mode,
+            !cx.text_system().all_font_names().is_empty(),
+        )
+    });
+    if has_fonts {
+        assert!(!mode, "matching Georgia span should remain inline");
+        assert!(cx.debug_bounds("editor-text-input").is_some());
+        assert!(cx.debug_bounds("editor-preview-input").is_none());
+    } else {
+        assert!(
+            mode,
+            "unreliable test-font measurements must use preview mode"
+        );
+        assert!(cx.debug_bounds("editor-preview-input").is_some());
+    }
+}
+
+#[gpui::test]
+fn preview_mode_quartz_follows_font_measurements(cx: &mut TestAppContext) {
+    check_preview_mode_quartz(cx, &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+}
+
+pub(crate) fn check_preview_mode_rotated(cx: &mut TestAppContext, root: &std::path::Path) {
+    let path = root.join("fixtures/fonts/rotated-90.pdf");
+    let (editor, cx) = mount_file(cx, 1., path);
+    let span = cx.update(|_, cx| {
+        editor
+            .read(cx)
+            .document
+            .as_ref()
+            .unwrap()
+            .text_spans(0)
+            .unwrap()[0]
+            .clone()
+    });
+    let position = page_point(
+        &editor,
+        cx,
+        span.rect.x + span.rect.w / 2.,
+        span.rect.y + span.rect.h / 2.,
+    );
+    click_at(cx, position);
+    cx.update(|_, cx| {
+        let edit = editor.read(cx).text_edit.as_ref().unwrap();
+        assert_eq!(edit.span.as_ref().unwrap().id, span.id);
+        assert!(edit.preview_mode);
+        assert!(edit.preview_image.is_none());
+    });
+    assert!(cx.debug_bounds("editor-preview-input").is_some());
+    assert!(cx.debug_bounds("editor-text-input").is_none());
+
+    let replacement: String = span
+        .text
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .take(2)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input(&replacement.chars().next().unwrap().to_string());
+    draw(cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    draw(cx);
+    cx.update(|_, cx| {
+        assert!(
+            editor
+                .read(cx)
+                .text_edit
+                .as_ref()
+                .unwrap()
+                .preview_image
+                .is_none()
+        )
+    });
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input(&replacement);
+    draw(cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(20));
+    draw(cx);
+    cx.update(|_, cx| {
+        assert!(
+            editor
+                .read(cx)
+                .text_edit
+                .as_ref()
+                .unwrap()
+                .preview_image
+                .is_none()
+        )
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    draw(cx);
+    cx.update(|_, cx| {
+        let editor = editor.read(cx);
+        let edit = editor.text_edit.as_ref().unwrap();
+        assert!(
+            edit.preview.as_ref().is_some_and(Result::is_ok),
+            "{:?}",
+            edit.preview
+        );
+        let preview = edit.preview_image.as_ref().expect("preview image");
+        let History::Document { bytes, .. } = editor.document_history().unwrap() else {
+            panic!("missing document bytes");
+        };
+        let mut staged = PdfDocument::open_bytes(&bytes).unwrap();
+        staged.edit_span(&span.id, &replacement).unwrap();
+        let expected = staged.render_page(0, 2.).unwrap();
+        let x = (preview.rect.x * 2.).round() as usize;
+        let y = (preview.rect.y * 2.).round() as usize;
+        let width = (preview.rect.w * 2.).round() as usize;
+        let height = (preview.rect.h * 2.).round() as usize;
+        let actual = preview.image.as_bytes(0).unwrap();
+        assert_eq!(actual.len(), width * height * 4);
+        for row in 0..height {
+            for col in 0..width {
+                let i = (row * width + col) * 4;
+                let j = ((y + row) * expected.width as usize + x + col) * 4;
+                assert_eq!(
+                    &actual[i..i + 4],
+                    &[
+                        expected.rgba[j + 2],
+                        expected.rgba[j + 1],
+                        expected.rgba[j],
+                        expected.rgba[j + 3]
+                    ]
+                );
+            }
+        }
+        assert_eq!(
+            editor.document.as_ref().unwrap().text_spans(0).unwrap()[0],
+            span
+        );
+        assert!(editor.undo.is_empty());
+        assert!(!editor.dirty);
+    });
+    assert!(cx.debug_bounds("editor-preview-image").is_some());
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input(&format!("{replacement}{replacement}"));
+    draw(cx);
+    cx.simulate_keystrokes("escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(120));
+    draw(cx);
+    assert!(cx.debug_bounds("editor-preview-image").is_none());
+    cx.update(|_, cx| {
+        let editor = editor.read(cx);
+        assert!(editor.text_edit.is_none());
+        assert!(!editor.dirty);
+        assert!(editor.undo.is_empty());
+    });
+}
+
+#[gpui::test]
+fn preview_mode_rotated_renders_staged_edit(cx: &mut TestAppContext) {
+    check_preview_mode_rotated(cx, &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+}
+
 fn check_original_font_edit(cx: &mut TestAppContext, zoom: f32) {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fonts/quartz-mixed.pdf");
@@ -211,23 +544,61 @@ fn check_original_font_edit(cx: &mut TestAppContext, zoom: f32) {
     cx.simulate_mouse_move(position, None, Modifiers::none());
     draw(cx);
     cx.update(|_, cx| assert!(editor.read(cx).hovered_span.is_some()));
+    let hover = cx.debug_bounds("editor-hover-editable").unwrap();
+    let expected = page_point(&editor, cx, span.rect.x, span.rect.y);
+    assert!((f32::from(hover.left() - expected.x)).abs() < 1.);
+    assert!(
+        (f32::from(hover.top() - expected.y)).abs() < 1.,
+        "hover {hover:?}, expected {expected:?}, selected {:?}",
+        cx.update(|_, cx| editor
+            .read(cx)
+            .hovered_span
+            .as_ref()
+            .map(|hover| hover.span.clone()))
+    );
     click_at(cx, position);
-    cx.update(|_, cx| {
+    cx.update(|window, cx| {
         let edit = editor.read(cx).text_edit.as_ref().expect("span editor");
         assert_eq!(
             edit.input.read(cx).value(),
             edit.span.as_ref().unwrap().text
         );
+        if edit.preview_mode {
+            return;
+        }
         let line_height = edit.input.read(cx).line_height().unwrap();
         assert!(
             (f32::from(line_height) - span.rect.h * zoom).abs() < 1.,
             "line height {line_height:?} at zoom {zoom}"
         );
+        let font = super::canvas::inline_font(&span, &cx.text_system().all_font_names());
+        let line = window.text_system().shape_line(
+            span.text.clone().into(),
+            px(span.size * zoom),
+            &[gpui::TextRun {
+                len: span.text.len(),
+                font,
+                ..Default::default()
+            }],
+            None,
+        );
+        let input_top = edit.input.read(cx).text_bounds().unwrap().top();
+        let baseline = input_top + (line_height - line.ascent - line.descent) / 2. + line.ascent;
+        let page_top = editor.read(cx).page_origins[&0].get().origin.y;
+        assert!((f32::from(baseline - page_top) - span.baseline * zoom).abs() < 1.);
     });
-    let bounds = cx.debug_bounds("editor-text-input").unwrap();
-    let expected = page_point(&editor, cx, span.rect.x, span.rect.y);
-    assert!((f32::from(bounds.left() - expected.x)).abs() < 1.);
-    assert!((f32::from(bounds.top() - expected.y)).abs() < 1.);
+    assert!(cx.debug_bounds("editor-font-badge").is_some());
+    assert_eq!(
+        super::overlay::font_badge(&span, None),
+        format!("Font: {} {}pt — original", span.font.base_font, span.size)
+    );
+    if let Some(bounds) = cx.debug_bounds("editor-text-input") {
+        let expected = page_point(&editor, cx, span.rect.x, span.rect.y);
+        assert!((f32::from(bounds.left() - expected.x)).abs() < 1.);
+        assert!((f32::from(bounds.top() - expected.y)).abs() < 1.);
+    } else {
+        assert!(cx.debug_bounds("editor-preview-input").is_some());
+    }
     cx.simulate_keystrokes("escape");
     draw(cx);
     cx.update(|_, cx| assert!(editor.read(cx).text_edit.is_none()));
@@ -236,12 +607,19 @@ fn check_original_font_edit(cx: &mut TestAppContext, zoom: f32) {
     cx.simulate_keystrokes("cmd-a");
     let replacement = "Georgia serif line for editing.";
     cx.simulate_input(replacement);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(120));
+    draw(cx);
     cx.update(|_, cx| {
         let edit = editor.read(cx).text_edit.as_ref().expect("span editor");
         assert_eq!(edit.input.read(cx).value(), replacement);
-        assert_eq!(
-            edit.preview.as_ref().unwrap().as_deref(),
-            Ok("Original font")
+        assert!(
+            edit.preview
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .font_preserved
         );
         assert!(
             editor
@@ -271,7 +649,10 @@ fn check_original_font_edit(cx: &mut TestAppContext, zoom: f32) {
         let image = &editor.cache[&(0, scale)];
         assert!(!std::sync::Arc::ptr_eq(&original_image, image));
         assert_ne!(original_image.as_bytes(0), image.as_bytes(0));
-        assert_eq!(editor.edit_badge.as_deref(), Some("Original font"));
+        assert_eq!(
+            editor.edit_badge.as_deref(),
+            Some(super::overlay::font_badge(&span, None).as_str())
+        );
     });
     cx.simulate_keystrokes("cmd-z");
     draw(cx);
@@ -291,6 +672,9 @@ fn check_original_font_edit(cx: &mut TestAppContext, zoom: f32) {
     cx.simulate_keystrokes("cmd-shift-z");
     draw(cx);
     super::toolbar::with_temporary_pdf(|path| {
+        let source =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fonts/quartz-mixed.pdf");
+        std::fs::copy(source, path).map_err(|error| error.to_string())?;
         editor.update(cx, |editor, _| editor.path = path.to_path_buf());
         cx.simulate_keystrokes("cmd-s");
         draw(cx);
@@ -303,9 +687,237 @@ fn check_original_font_edit(cx: &mut TestAppContext, zoom: f32) {
         {
             return Err("Saved PDF did not contain edited text".into());
         }
+        std::fs::remove_file(path.with_file_name("document.pdf.bak"))
+            .map_err(|error| error.to_string())?;
         Ok(())
     })
     .unwrap();
+}
+
+#[gpui::test]
+fn hover_read_only_tooltip_and_font_preview_badges(cx: &mut TestAppContext) {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fonts/std14-helvetica.pdf");
+    let (editor, cx) = mount_file(cx, 1., path);
+    let span = cx.update(|_, cx| {
+        editor
+            .read(cx)
+            .document
+            .as_ref()
+            .unwrap()
+            .text_spans(0)
+            .unwrap()[0]
+            .clone()
+    });
+    let position = page_point(
+        &editor,
+        cx,
+        span.rect.x + 5.,
+        span.rect.y + span.rect.h / 2.,
+    );
+    cx.simulate_mouse_move(position, None, Modifiers::none());
+    draw(cx);
+    editor.update(cx, |editor, cx| {
+        editor.hovered_span.as_mut().unwrap().read_only_reason =
+            Some("Type3 fonts are read-only".into());
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("editor-hover-read-only").is_some());
+    assert!(
+        cx.debug_bounds("editor-read-only-tooltip:Type3 fonts are read-only")
+            .is_some()
+    );
+    cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+    draw(cx);
+    cx.update(|_, cx| assert!(editor.read(cx).text_edit.is_none()));
+    editor.update(cx, |editor, cx| {
+        editor.hovered_span.as_mut().unwrap().read_only_reason = None;
+        cx.notify();
+    });
+    click_at(cx, position);
+    let expected = format!(
+        "Font: {} {}pt — substituted with Helvetica",
+        span.font.base_font, span.size
+    );
+    editor.update(cx, |editor, cx| {
+        editor.text_edit.as_mut().unwrap().preview = Some(Ok(folio_core::textedit::EditOutcome {
+            font_preserved: false,
+            resubset: false,
+            substituted_chars: vec!['€'],
+            substitute_font: Some("Helvetica".into()),
+        }));
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("editor-font-badge").is_some());
+    cx.update(|_, cx| {
+        let editor = editor.read(cx);
+        let preview = editor
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .preview
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert_eq!(super::overlay::font_badge(&span, Some(preview)), expected);
+    });
+    editor.update(cx, |editor, cx| {
+        editor.text_edit.as_mut().unwrap().preview = Some(Err("preview error".into()));
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("editor-font-badge").is_some());
+}
+
+#[gpui::test]
+fn find_hooks_highlight_scroll_and_mount_slot(cx: &mut TestAppContext) {
+    let (editor, cx) = mount(cx, 1.);
+    cx.simulate_resize(size(px(800.), px(600.)));
+    draw(cx);
+    cx.update(|window, cx| {
+        let bar = cx.new(|_| TestFindBar);
+        editor.update(cx, |editor, cx| {
+            assert!(!editor.all_text_spans().unwrap().is_empty());
+            editor.set_find_bar(Some(bar.into()), cx);
+            editor
+                .set_search_highlights(
+                    vec![
+                        SearchHighlight {
+                            page: 0,
+                            rect: PdfRect::new(72., 72., 60., 15.),
+                        },
+                        SearchHighlight {
+                            page: 2,
+                            rect: PdfRect::new(72., 550., 60., 15.),
+                        },
+                    ],
+                    Some(0),
+                    cx,
+                )
+                .unwrap();
+            assert!(editor.set_search_highlights(vec![], Some(0), cx).is_err());
+            editor.scroll_to_search_match(1, window, cx).unwrap();
+        });
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("test-find-bar").is_some());
+    assert!(cx.debug_bounds("editor-search-highlight-1").is_some());
+    cx.update(|_, cx| {
+        let editor = editor.read(cx);
+        assert_eq!(editor.active_search_highlight, Some(1));
+        assert_eq!(editor.page, 2);
+        assert!(editor.scroll.offset().y < px(0.));
+        let origin = editor.page_origins[&2].get().origin;
+        let viewport = editor.scroll.bounds();
+        let highlight_y = origin.y + px(557.5);
+        assert!(highlight_y >= viewport.top() && highlight_y <= viewport.bottom());
+    });
+    editor.update(cx, |editor, cx| editor.set_find_bar(None, cx));
+    draw(cx);
+    assert!(cx.debug_bounds("test-find-bar").is_none());
+}
+
+#[gpui::test]
+fn find_batch_replacements_are_one_undo_step_and_reject_stale_spans(cx: &mut TestAppContext) {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fonts/quartz-mixed.pdf");
+    let (editor, cx) = mount_file(cx, 1., path);
+    let spans = cx.update(|_, cx| editor.read(cx).all_text_spans().unwrap());
+    let replacements = vec![
+        SpanReplacement {
+            span: spans[0].clone(),
+            text: "Folio Font".into(),
+        },
+        SpanReplacement {
+            span: spans[1].clone(),
+            text: "Georgia serif line for editing.".into(),
+        },
+    ];
+    let position = page_point(
+        &editor,
+        cx,
+        spans[1].rect.x + 5.,
+        spans[1].rect.y + spans[1].rect.h / 2.,
+    );
+    click_at(cx, position);
+    assert!(
+        editor
+            .update(cx, |editor, cx| editor
+                .replace_text_spans(replacements.clone(), cx))
+            .is_err()
+    );
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    let results = editor
+        .update(cx, |editor, cx| {
+            editor.replace_text_spans(replacements.clone(), cx)
+        })
+        .unwrap();
+    assert!(
+        results.iter().all(|result| result.outcome.is_ok()),
+        "{results:?}"
+    );
+    cx.update(|_, cx| {
+        let editor = editor.read(cx);
+        assert!(editor.is_dirty());
+        assert_eq!(editor.undo.len(), 1);
+        let updated = editor.all_text_spans().unwrap();
+        for replacement in &replacements {
+            assert!(updated.iter().any(|span| span.text == replacement.text));
+        }
+    });
+    let stale = editor
+        .update(cx, |editor, cx| {
+            editor.replace_text_spans(vec![replacements[0].clone()], cx)
+        })
+        .unwrap();
+    assert!(stale[0].outcome.is_err());
+    cx.update(|_, cx| assert_eq!(editor.read(cx).undo.len(), 1));
+    cx.simulate_keystrokes("cmd-z");
+    draw(cx);
+    cx.update(|_, cx| {
+        let original = editor.read(cx).all_text_spans().unwrap();
+        assert!(replacements.iter().all(|replacement| {
+            original
+                .iter()
+                .any(|span| span.text == replacement.span.text)
+        }));
+    });
+    cx.simulate_keystrokes("cmd-shift-z");
+    draw(cx);
+    cx.update(|_, cx| {
+        let redone = editor.read(cx).all_text_spans().unwrap();
+        assert!(
+            replacements
+                .iter()
+                .all(|replacement| redone.iter().any(|span| span.text == replacement.text))
+        );
+    });
+    let mut invalid = spans[2].clone();
+    invalid.id.page = 9999;
+    let mixed = editor
+        .update(cx, |editor, cx| {
+            editor.replace_text_spans(
+                vec![
+                    SpanReplacement {
+                        span: invalid,
+                        text: "invalid".into(),
+                    },
+                    SpanReplacement {
+                        span: spans[2].clone(),
+                        text: "Italic Georgia note".into(),
+                    },
+                ],
+                cx,
+            )
+        })
+        .unwrap();
+    assert!(mixed[0].outcome.is_err());
+    assert!(mixed[1].outcome.is_ok(), "{mixed:?}");
 }
 
 #[gpui::test]
@@ -374,6 +986,10 @@ fn inline_text_selection_and_keyboard_navigation(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("cmd-a");
     cx.update(|_, cx| assert_eq!(input.read(cx).selected_range(), 0..span.text.len()));
     cx.simulate_keystrokes("backspace");
+    draw(cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(120));
+    draw(cx);
     cx.update(|_, cx| {
         assert!(
             editor
@@ -388,6 +1004,10 @@ fn inline_text_selection_and_keyboard_navigation(cx: &mut TestAppContext) {
         );
     });
     cx.simulate_input("G");
+    draw(cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(120));
+    draw(cx);
     cx.update(|_, cx| {
         assert!(
             editor
@@ -899,6 +1519,143 @@ fn shell_hooks_observe_state_and_preserve_first_backup(cx: &mut TestAppContext) 
     .unwrap();
 }
 
+#[gpui::test]
+fn read_only_destination_is_not_replaced(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+
+    super::toolbar::with_temporary_pdf(|path| {
+        std::fs::copy(fixture(), path).map_err(|error| error.to_string())?;
+        let before = std::fs::read(path).map_err(|error| error.to_string())?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444))
+            .map_err(|error| error.to_string())?;
+        let (editor, cx) = mount_file(cx, 1., path.to_path_buf());
+        editor.update(cx, |editor, _| editor.dirty = true);
+        let error = editor
+            .update(cx, |editor, cx| editor.save_to_current_path(cx))
+            .unwrap_err();
+        assert!(error.contains("read-only"), "{error}");
+        assert!(cx.update(|_, cx| editor.read(cx).is_dirty()));
+        assert_eq!(
+            std::fs::read(path).map_err(|error| error.to_string())?,
+            before
+        );
+        assert!(!path.with_file_name("document.pdf.bak").exists());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn pending_gesture_and_image_guard_save_and_can_be_cancelled(cx: &mut TestAppContext) {
+    let (editor, cx) = mount(cx, 1.);
+    click_control(cx, "editor-tool-Rectangle");
+    let position = page_point(&editor, cx, 50., 70.);
+    cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+    cx.update(|_, cx| assert!(editor.read(cx).is_dirty()));
+    assert!(
+        editor
+            .update(cx, |editor, cx| editor.save_to_current_path(cx))
+            .is_err()
+    );
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+    draw(cx);
+    cx.update(|_, cx| assert!(!editor.read(cx).is_dirty()));
+
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        2,
+        2,
+        image::Rgba([0, 255, 0, 255]),
+    ))
+    .write_to(&mut png, image::ImageFormat::Png)
+    .unwrap();
+    editor.update(cx, |editor, cx| {
+        editor.image_bytes = Some(png.into_inner());
+        editor.tool = Tool::Image;
+        cx.notify();
+    });
+    cx.update(|_, cx| assert!(editor.read(cx).is_dirty()));
+    assert!(
+        editor
+            .update(cx, |editor, cx| editor.save_to_current_path(cx))
+            .is_err()
+    );
+    drag(&editor, cx, (50., 70.), (90., 110.));
+    cx.update(|_, cx| {
+        let editor = editor.read(cx);
+        assert!(editor.image_bytes.is_none());
+        assert!(matches!(
+            editor.annotations.last(),
+            Some(Annotation::Image { .. })
+        ));
+        assert!(editor.is_dirty());
+    });
+    super::toolbar::with_temporary_pdf(|path| {
+        editor.update(cx, |editor, cx| editor.save_to(path.to_path_buf(), cx))?;
+        cx.update(|_, cx| assert!(!editor.read(cx).is_dirty()));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn history_limits_bound_snapshots_and_discard_oldest() {
+    let snapshot = |n| History::Document {
+        bytes: vec![0; n],
+        annotations: Vec::new(),
+        page: 0,
+    };
+    let mut undo = vec![snapshot(4), snapshot(5), snapshot(6)];
+    let mut redo = Vec::new();
+    super::trim_history(&mut undo, &mut redo, 2, 20);
+    assert_eq!(undo.len(), 2);
+    assert_eq!(undo[0].allocated_bytes(), 5);
+    redo.push(snapshot(4));
+    super::trim_history(&mut undo, &mut redo, 50, 10);
+    assert_eq!(undo.len(), 1);
+    assert_eq!(undo[0].allocated_bytes(), 6);
+    assert_eq!(redo.len(), 1);
+    redo.push(snapshot(11));
+    super::trim_history(&mut undo, &mut redo, 50, 10);
+    assert!(redo.is_empty());
+    undo = (0..super::HISTORY_LIMIT + 3).map(snapshot).collect();
+    super::trim_history(
+        &mut undo,
+        &mut redo,
+        super::HISTORY_LIMIT,
+        super::HISTORY_BYTES_LIMIT,
+    );
+    assert_eq!(undo.len(), super::HISTORY_LIMIT);
+    assert_eq!(undo[0].allocated_bytes(), 3);
+}
+
+#[gpui::test]
+fn history_limit_preserves_latest_undo_and_redo(cx: &mut TestAppContext) {
+    let (editor, cx) = mount(cx, 1.);
+    editor.update(cx, |editor, _| {
+        for index in 0..super::HISTORY_LIMIT + 3 {
+            editor.checkpoint();
+            editor.annotations.push(Annotation::Whiteout {
+                page: 0,
+                rect: PdfRect::new(index as f32, 0., 1., 1.),
+                color: Color::WHITE,
+            });
+        }
+        assert_eq!(editor.undo.len(), super::HISTORY_LIMIT);
+        assert!(editor.history_warning.is_some());
+        for _ in 0..super::HISTORY_LIMIT + 1 {
+            editor.undo();
+        }
+        assert_eq!(editor.annotations.len(), 3);
+        assert_eq!(editor.redo.len(), super::HISTORY_LIMIT);
+        for _ in 0..super::HISTORY_LIMIT {
+            editor.redo();
+        }
+        assert_eq!(editor.annotations.len(), super::HISTORY_LIMIT + 3);
+    });
+}
+
 fn sweep_span(
     editor: &Entity<EditorView>,
     cx: &mut VisualTestContext,
@@ -1050,10 +1807,7 @@ fn sweep_span(
     before_save
 }
 
-#[gpui::test]
-#[ignore = "Corpus sweep reports known editor and engine failures; run explicitly"]
-fn realworld_and_fonts_ui_sweep(cx: &mut TestAppContext) {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+pub(crate) fn run_ui_sweep(cx: &mut TestAppContext, root: &std::path::Path) {
     let output = root.join("target/tmp/ui-sweep");
     std::fs::create_dir_all(&output).unwrap();
     let mut files = Vec::new();
@@ -1068,6 +1822,12 @@ fn realworld_and_fonts_ui_sweep(cx: &mut TestAppContext) {
             .collect();
         entries.sort();
         files.extend(entries.into_iter().map(|path| (group, path)));
+    }
+
+    #[gpui::test]
+    #[ignore = "Corpus sweep reports known editor and engine failures; run explicitly"]
+    fn realworld_and_fonts_ui_sweep(cx: &mut TestAppContext) {
+        run_ui_sweep(cx, &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
     }
     assert!(!files.is_empty(), "No sweep fixtures found");
     let (editor, cx) = mount_file(cx, 1., files[0].1.clone());

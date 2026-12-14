@@ -25,11 +25,14 @@ fn duplicate_text_spans_keep_their_own_rectangles() {
         "Resources" => resources_id,
         "Contents" => content_id,
     });
-    pdf.objects.insert(pages_id, Object::Dictionary(dictionary! {
-        "Type" => "Pages",
-        "Kids" => vec![Object::Reference(page_id)],
-        "Count" => 1,
-    }));
+    pdf.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
     let catalog_id = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
     pdf.trailer.set("Root", catalog_id);
     let mut bytes = Vec::new();

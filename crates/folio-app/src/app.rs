@@ -7,6 +7,9 @@ use gpui::{
 };
 use std::path::PathBuf;
 
+#[path = "find.rs"]
+mod find;
+
 #[derive(Clone, Debug)]
 pub enum Navigate {
     Home,
@@ -32,6 +35,7 @@ pub struct FolioApp {
     screen: Screen,
     window_title: String,
     editor_observer: Option<Subscription>,
+    find_bar: Option<Entity<find::FindBar>>,
 }
 
 impl FolioApp {
@@ -58,6 +62,7 @@ impl FolioApp {
                     screen: Screen::Editor(editor),
                     window_title: title,
                     editor_observer: None,
+                    find_bar: None,
                 };
                 let editor = match &app.screen {
                     Screen::Editor(editor) => Some(editor.clone()),
@@ -74,6 +79,7 @@ impl FolioApp {
             screen: Screen::Home(home),
             window_title: "Folio".into(),
             editor_observer: None,
+            find_bar: None,
         }
     }
 
@@ -88,6 +94,7 @@ impl FolioApp {
     }
 
     pub fn navigate(&mut self, to: Navigate, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_find_bar(cx);
         let weak: WeakEntity<FolioApp> = cx.entity().downgrade();
         self.screen = match to {
             Navigate::Home => {
@@ -181,7 +188,10 @@ impl FolioApp {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
-        if modifiers.platform && key.eq_ignore_ascii_case("o") {
+        if modifiers.platform && key.eq_ignore_ascii_case("f") {
+            self.open_find_bar(window, cx);
+            cx.stop_propagation();
+        } else if modifiers.platform && key.eq_ignore_ascii_case("o") {
             self.open_pdf_picker(window, cx);
             cx.stop_propagation();
         } else if modifiers.platform
@@ -190,6 +200,37 @@ impl FolioApp {
             self.request_close(window, cx);
             cx.stop_propagation();
         }
+    }
+
+    fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Screen::Editor(editor) = &self.screen else {
+            return;
+        };
+        let editor = editor.clone();
+        if let Some(find_bar) = &self.find_bar {
+            find_bar.update(cx, |bar, cx| bar.focus(window, cx));
+            return;
+        }
+        let app = cx.entity().downgrade();
+        let find_bar = cx.new(|cx| find::FindBar::new(app, editor.clone(), window, cx));
+        editor.update(cx, |editor, cx| {
+            editor.set_find_bar(Some(find_bar.clone().into()), cx)
+        });
+        self.find_bar = Some(find_bar);
+        cx.notify();
+    }
+
+    fn clear_find_bar(&mut self, cx: &mut Context<Self>) {
+        if self.find_bar.take().is_none() {
+            return;
+        }
+        if let Screen::Editor(editor) = &self.screen {
+            let _ = editor.update(cx, |editor, cx| {
+                let _ = editor.set_search_highlights(Vec::new(), None, cx);
+                editor.set_find_bar(None, cx);
+            });
+        }
+        cx.notify();
     }
 
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -113,9 +113,7 @@ impl ToolView {
         if valid.is_empty() {
             if rejected > 0 {
                 let exts = accepted_exts.join(", ");
-                self.error = Some(
-                    format!("{} accepts: .{exts}", self.kind.title()).into(),
-                );
+                self.error = Some(format!("{} accepts: .{exts}", self.kind.title()).into());
                 cx.notify();
             }
             return;
@@ -382,12 +380,7 @@ impl ToolView {
         }));
     }
 
-    fn open_pdf_in_folio(
-        &mut self,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_pdf_in_folio(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         record_recent_file(&path);
         let _ = self.app.update(cx, |app, cx| {
             app.navigate(
@@ -470,10 +463,7 @@ impl ToolView {
                     .border_color(theme::border())
                     .text_xs()
                     .text_color(theme::ink_muted())
-                    .child(format!(
-                        "Accepts: .{}",
-                        self.kind.accepts().join(", .")
-                    )),
+                    .child(format!("Accepts: .{}", self.kind.accepts().join(", ."))),
             )
     }
 
@@ -777,14 +767,16 @@ impl ToolView {
                     }))
                     .into_any_element()
             })
-            .when(self.kind == ToolKind::Merge && self.files.len() == 1, |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::ink_muted())
-                        .child("Add at least one more PDF to merge. Use ↑ / ↓ to set page order."),
-                )
-            })
+            .when(
+                self.kind == ToolKind::Merge && self.files.len() == 1,
+                |this| {
+                    this.child(
+                        div().text_xs().text_color(theme::ink_muted()).child(
+                            "Add at least one more PDF to merge. Use ↑ / ↓ to set page order.",
+                        ),
+                    )
+                },
+            )
     }
 
     fn render_output_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -888,11 +880,11 @@ impl ToolView {
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .when(can_run, |this| {
-                                this.cursor_pointer()
-                                    .hover(|s| s.opacity(0.9))
-                                    .on_click(cx.listener(|view, _, window, cx| {
+                                this.cursor_pointer().hover(|s| s.opacity(0.9)).on_click(
+                                    cx.listener(|view, _, window, cx| {
                                         view.run_tool(window, cx);
-                                    }))
+                                    }),
+                                )
                             })
                             .child(if self.running {
                                 "Working…".to_string()

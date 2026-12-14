@@ -1,4 +1,4 @@
-use super::{EditorView, Gesture, ParagraphEdit, TextEdit, Tool, state};
+use super::{EditorView, Gesture, HoveredSpan, ParagraphEdit, TextEdit, Tool, state};
 use crate::theme;
 use folio_core::{Annotation, Color, FieldKind, FontFamily, PdfRect};
 use gpui::{
@@ -21,6 +21,20 @@ fn outcome_label(outcome: &folio_core::textedit::EditOutcome) -> String {
             outcome.substituted_chars.iter().collect::<String>()
         )
     }
+}
+
+pub(super) fn font_badge(
+    span: &folio_core::textedit::TextSpan,
+    outcome: Option<&folio_core::textedit::EditOutcome>,
+) -> String {
+    let status = match outcome {
+        Some(outcome) if !outcome.font_preserved => format!(
+            "substituted with {}",
+            outcome.substitute_font.as_deref().unwrap_or("unknown font")
+        ),
+        _ => "original".into(),
+    };
+    format!("Font: {} {}pt — {status}", span.font.base_font, span.size)
 }
 
 #[cfg(test)]
@@ -367,15 +381,37 @@ impl EditorView {
                 return;
             }
             match self.document.as_ref().unwrap().span_at(page, at.0, at.1) {
-                Ok(Some(span)) => self.begin_text(
-                    page,
-                    span.rect,
-                    span.text.clone(),
-                    span.size,
-                    Some(span),
-                    window,
-                    cx,
-                ),
+                Ok(Some(span)) => {
+                    let reason = self
+                        .hovered_span
+                        .as_ref()
+                        .filter(|hover| hover.span.id == span.id)
+                        .map(|hover| hover.read_only_reason.clone())
+                        .unwrap_or_else(|| {
+                            super::span_read_only_reason(self.document.as_ref().unwrap(), &span.id)
+                                .unwrap_or_else(|error| {
+                                    Some(format!(
+                                        "Could not check whether text is editable: {error}"
+                                    ))
+                                })
+                        });
+                    if let Some(reason) = reason {
+                        self.hovered_span = Some(HoveredSpan {
+                            span,
+                            read_only_reason: Some(reason),
+                        });
+                    } else {
+                        self.begin_text(
+                            page,
+                            span.rect,
+                            span.text.clone(),
+                            span.size,
+                            Some(span),
+                            window,
+                            cx,
+                        );
+                    }
+                }
                 Ok(None) => {}
                 Err(e) => self.error = Some(format!("Could not read page text: {e}")),
             }
@@ -390,7 +426,7 @@ impl EditorView {
         cx.notify();
     }
 
-    fn begin_text(
+    pub(super) fn begin_text(
         &mut self,
         page: usize,
         rect: PdfRect,
@@ -401,6 +437,9 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
+        let preview_mode = span
+            .as_ref()
+            .is_some_and(|span| super::preview::needs_preview(span, self.zoom, window, cx));
         let subscription = span.as_ref().map(|_| {
             cx.subscribe(&input, |this, source, event: &InputEvent, cx| {
                 if !matches!(event, InputEvent::Change) {
@@ -419,15 +458,21 @@ impl EditorView {
             })
         });
         input.update(cx, |input, cx| input.focus(window, cx));
+        let initial_text = input.read(cx).value().to_string();
         self.text_edit = Some(TextEdit {
             page,
             rect,
             font_size,
             input,
+            initial_text,
             span,
             paragraph: None,
             fit_width: false,
             preview: None,
+            preview_mode,
+            preview_zoom: self.zoom,
+            preview_image: None,
+            preview_task: None,
             _subscription: subscription,
         });
         cx.on_next_frame(window, |this, window, cx| {
@@ -440,6 +485,14 @@ impl EditorView {
     }
 
     pub(super) fn refresh_span_preview(&mut self, cx: &mut Context<Self>) {
+        if self
+            .text_edit
+            .as_ref()
+            .is_some_and(|edit| edit.preview_mode && edit.paragraph.is_none())
+        {
+            self.schedule_rendered_preview(cx);
+            return;
+        }
         let Some(edit) = self.text_edit.as_ref() else {
             return;
         };
@@ -458,7 +511,6 @@ impl EditorView {
             .as_ref()
             .expect("text edit requires a document")
             .preview_edit_with(&span.id, &text, options)
-            .map(|outcome| outcome_label(&outcome))
             .map_err(|error| error.to_string());
         self.text_edit.as_mut().unwrap().preview = Some(preview);
         cx.notify();
@@ -478,7 +530,7 @@ impl EditorView {
             if edit
                 .span
                 .as_ref()
-                .is_some_and(|span| edit.input.read(cx).value() != span.text)
+                .is_some_and(|_| edit.input.read(cx).value() != edit.initial_text)
             {
                 self.error = Some("Finish or cancel the current text edit first".into());
                 cx.notify();
@@ -503,6 +555,21 @@ impl EditorView {
         let Some(span) = paragraph.lines.first().cloned() else {
             return;
         };
+        for line in &paragraph.lines {
+            match super::span_read_only_reason(self.document.as_ref().unwrap(), &line.id) {
+                Ok(None) => {}
+                Ok(Some(reason)) => {
+                    self.error = Some(reason);
+                    cx.notify();
+                    return;
+                }
+                Err(error) => {
+                    self.error = Some(format!("Could not check whether text is editable: {error}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         let textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(paragraph.lines.len().max(2))
@@ -595,10 +662,22 @@ impl EditorView {
             let at = local(position, bounds, self.zoom);
             match self.document.as_ref().unwrap().span_at(page, at.0, at.1) {
                 Ok(span) => {
-                    let old = self.hovered_span.as_ref().map(|s| (s.page, s.rect));
-                    let new = span.as_ref().map(|s| (s.page, s.rect));
+                    let old = self.hovered_span.as_ref().map(|hover| &hover.span.id);
+                    let new = span.as_ref().map(|s| &s.id);
                     if old != new {
-                        self.hovered_span = span;
+                        self.hovered_span = span.map(|span| {
+                            let read_only_reason = super::span_read_only_reason(
+                                self.document.as_ref().unwrap(),
+                                &span.id,
+                            )
+                            .unwrap_or_else(|error| {
+                                Some(format!("Could not check whether text is editable: {error}"))
+                            });
+                            HoveredSpan {
+                                span,
+                                read_only_reason,
+                            }
+                        });
                         cx.notify();
                     }
                 }
@@ -643,13 +722,14 @@ impl EditorView {
             return;
         };
         let text = edit.input.read(cx).value().to_string();
-        if text == span.text {
+        if text == edit.initial_text {
             self.text_edit = None;
             self.focus.focus(window, cx);
             cx.notify();
             return;
         }
         let id = span.id.clone();
+        let badge_span = span.clone();
         let options = super::EditOptions {
             fit_width: edit.fit_width,
         };
@@ -677,13 +757,14 @@ impl EditorView {
             .edit_span_with(&id, &text, options)
         {
             Ok(outcome) => {
-                self.undo.push(previous);
-                self.redo.clear();
+                self.record_history(previous);
                 self.cache.clear();
                 self.cached_scales.clear();
+                self.search_highlights.clear();
+                self.active_search_highlight = None;
                 self.dirty = true;
                 self.error = None;
-                self.edit_badge = Some(outcome_label(&outcome));
+                self.edit_badge = Some(font_badge(&badge_span, Some(&outcome)));
                 self.text_edit = None;
                 self.focus.focus(window, cx);
             }
@@ -723,10 +804,11 @@ impl EditorView {
         };
         match self.document.as_mut().unwrap().edit_paragraph(&id, &text) {
             Ok(outcome) => {
-                self.undo.push(previous);
-                self.redo.clear();
+                self.record_history(previous);
                 self.cache.clear();
                 self.cached_scales.clear();
+                self.search_highlights.clear();
+                self.active_search_highlight = None;
                 self.dirty = true;
                 self.error = None;
                 self.edit_badge = if outcome.font_preserved() {
@@ -847,11 +929,11 @@ impl EditorView {
                             width,
                         })
                     }
-                    Tool::Image => self.image_bytes.clone().map(|bytes| Annotation::Image {
-                        page,
-                        rect,
-                        bytes,
-                    }),
+                    Tool::Image => {
+                        self.image_bytes
+                            .take()
+                            .map(|bytes| Annotation::Image { page, rect, bytes })
+                    }
                     Tool::Sign => match self.pending_signature.take() {
                         Some(super::signature::Signature::Drawn(mut strokes)) => {
                             let mut a = Annotation::Ink {

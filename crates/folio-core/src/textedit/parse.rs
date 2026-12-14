@@ -202,7 +202,11 @@ pub(super) fn page_geometry(
         }
     }
     let (x0, y0, x1, y1) = box_values.unwrap_or((0.0, 0.0, 612.0, 792.0));
-    Ok(((x1 - x0).abs(), (y1 - y0).abs(), rotation.unwrap_or(0).rem_euclid(360)))
+    Ok((
+        (x1 - x0).abs(),
+        (y1 - y0).abs(),
+        rotation.unwrap_or(0).rem_euclid(360),
+    ))
 }
 
 pub(super) fn used_simple_font_codes(
@@ -1262,16 +1266,26 @@ fn substitute_chars(text: &mut String, ours: &str) {
 }
 
 /// Spans the engine can read but must not rewrite.
-pub(super) fn ensure_editable(span: &TextSpan) -> Result<()> {
+/// Why a span cannot be edited, in words a reader can be shown; `None` when
+/// it can. Cheap: decided from the span alone, without trying the edit.
+pub(super) fn read_only_reason(span: &TextSpan) -> Option<String> {
     if span.font.kind == FontKind::Type3 {
-        return Err(FolioError::Unsupported(
-            "text in a Type3 (glyph-procedure) font is read-only".into(),
-        ));
+        return Some(
+            "Read-only: this text uses a Type3 font, whose letters are drawn as pictures.".into(),
+        );
     }
     if span.id.stream_index >= FORM_STREAM_BASE {
-        return Err(FolioError::Unsupported(
-            "text inside a Form XObject is read-only for now".into(),
-        ));
+        return Some("Read-only: this text is inside a reusable form object (Form XObject), so editing it here could change other places too.".into());
     }
-    Ok(())
+    if span.text.trim().is_empty() {
+        return Some("Read-only: this line has no visible text.".into());
+    }
+    None
+}
+
+pub(super) fn ensure_editable(span: &TextSpan) -> Result<()> {
+    match read_only_reason(span) {
+        Some(reason) => Err(FolioError::Unsupported(reason)),
+        None => Ok(()),
+    }
 }

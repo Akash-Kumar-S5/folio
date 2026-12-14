@@ -3,7 +3,7 @@
 //! Any change to the source bytes drops the parse; an in-place text edit
 //! drops only the spans of the edited page.
 
-use super::TextSpan;
+use super::{SpanId, TextSpan};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -13,6 +13,9 @@ use std::{
 pub(crate) struct TexteditCache {
     parsed: Mutex<Option<Arc<harumi::Document>>>,
     spans: Mutex<HashMap<usize, Vec<TextSpan>>>,
+    /// Decoded text of spans whose shown text was normalised (control
+    /// characters from a producer's ToUnicode shown as spaces).
+    raw_text: Mutex<HashMap<SpanId, String>>,
 }
 
 impl TexteditCache {
@@ -44,10 +47,29 @@ impl TexteditCache {
             .insert(page, spans.to_vec());
     }
 
+    pub(crate) fn store_raw_text(&self, id: SpanId, text: String) {
+        self.raw_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, text);
+    }
+
+    pub(crate) fn raw_text(&self, id: &SpanId) -> Option<String> {
+        self.raw_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+    }
+
     /// The source bytes changed in unknown ways.
     pub(crate) fn clear(&self) {
         *self.parsed.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.spans.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.raw_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Only `page`'s content changed (fonts and other pages are untouched).
@@ -57,5 +79,9 @@ impl TexteditCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&page);
+        self.raw_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, _| id.page != page);
     }
 }

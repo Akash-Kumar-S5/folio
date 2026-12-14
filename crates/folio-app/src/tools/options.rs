@@ -143,10 +143,9 @@ impl ToolOptions {
                     SplitModeChoice::EveryPage => SplitMode::EveryPage,
                     SplitModeChoice::EveryN => {
                         let raw = self.split_every_n.read(cx).value().to_string();
-                        let n: usize = raw
-                            .trim()
-                            .parse()
-                            .map_err(|_| "Enter a positive whole number for pages per file.".to_string())?;
+                        let n: usize = raw.trim().parse().map_err(|_| {
+                            "Enter a positive whole number for pages per file.".to_string()
+                        })?;
                         if n == 0 {
                             return Err("Pages per file must be at least 1.".into());
                         }
@@ -192,7 +191,12 @@ impl ToolOptions {
                     .trim()
                     .parse()
                     .map_err(|_| "Angle must be a number in degrees (e.g. 45).".to_string())?;
-                let opacity = self.watermark_opacity.read(cx).value().end().clamp(0.05, 1.0);
+                let opacity = self
+                    .watermark_opacity
+                    .read(cx)
+                    .value()
+                    .end()
+                    .clamp(0.05, 1.0);
                 Ok(ToolJobParams::Watermark(WatermarkSpec {
                     text,
                     font_size,
@@ -358,17 +362,24 @@ fn render_rotate_options<V: 'static>(
                         .text_color(theme::ink())
                         .child("Rotation angle"),
                 )
-                .child(div().flex().flex_wrap().gap_2().children(angles.into_iter().map(
-                    |(deg, label)| {
-                        let selected = opts.rotate_degrees == deg;
-                        option_chip(("rot-deg", deg as usize), label, selected, cx.listener(
-                            move |view, _, _, cx| {
-                                get_opts(view).rotate_degrees = deg;
-                                cx.notify();
-                            },
-                        ))
-                    },
-                ))),
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(angles.into_iter().map(|(deg, label)| {
+                            let selected = opts.rotate_degrees == deg;
+                            option_chip(
+                                ("rot-deg", deg as usize),
+                                label,
+                                selected,
+                                cx.listener(move |view, _, _, cx| {
+                                    get_opts(view).rotate_degrees = deg;
+                                    cx.notify();
+                                }),
+                            )
+                        })),
+                ),
         )
         .child(
             div()
@@ -414,8 +425,11 @@ fn render_compress_options<V: 'static>(
         (CompressLevel::Medium, "Medium · Balanced size & quality"),
         (CompressLevel::High, "High compression · Smallest file"),
     ];
-    div().flex().flex_col().gap_2().children(levels.into_iter().enumerate().map(
-        |(idx, (level, label))| {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .children(levels.into_iter().enumerate().map(|(idx, (level, label))| {
             Radio::new(("compress-level", idx))
                 .label(label)
                 .checked(opts.compress_level == level)
@@ -423,8 +437,7 @@ fn render_compress_options<V: 'static>(
                     get_opts(view).compress_level = level;
                     cx.notify();
                 }))
-        },
-    ))
+        }))
 }
 
 fn render_watermark_options<V: 'static>(
@@ -523,35 +536,40 @@ fn render_watermark_options<V: 'static>(
                         .text_color(theme::ink_muted())
                         .child("Color:"),
                 )
-                .children(colors.into_iter().enumerate().map(|(idx, (col, name, hex))| {
-                    let active = opts.watermark_color == col;
-                    div()
-                        .id(("wm-color", idx))
-                        .px_2p5()
-                        .py_1()
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(if active {
-                            theme::accent()
-                        } else {
-                            theme::border()
-                        })
-                        .bg(if active {
-                            theme::accent_soft()
-                        } else {
-                            theme::surface()
-                        })
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            get_opts(view).watermark_color = col;
-                            cx.notify();
-                        }))
-                        .child(div().w(px(10.)).h(px(10.)).rounded_full().bg(rgb(hex)))
-                        .child(div().text_xs().text_color(theme::ink()).child(name))
-                })),
+                .children(
+                    colors
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, (col, name, hex))| {
+                            let active = opts.watermark_color == col;
+                            div()
+                                .id(("wm-color", idx))
+                                .px_2p5()
+                                .py_1()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(if active {
+                                    theme::accent()
+                                } else {
+                                    theme::border()
+                                })
+                                .bg(if active {
+                                    theme::accent_soft()
+                                } else {
+                                    theme::surface()
+                                })
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    get_opts(view).watermark_color = col;
+                                    cx.notify();
+                                }))
+                                .child(div().w(px(10.)).h(px(10.)).rounded_full().bg(rgb(hex)))
+                                .child(div().text_xs().text_color(theme::ink()).child(name))
+                        }),
+                ),
         )
 }
 
@@ -584,12 +602,15 @@ fn render_image_scale_options<V: 'static>(
                 .gap_2()
                 .children(scales.into_iter().enumerate().map(|(idx, (scale, label))| {
                     let selected = (opts.image_scale - scale).abs() < 0.01;
-                    option_chip(("img-scale", idx), label, selected, cx.listener(
-                        move |view, _, _, cx| {
+                    option_chip(
+                        ("img-scale", idx),
+                        label,
+                        selected,
+                        cx.listener(move |view, _, _, cx| {
                             get_opts(view).image_scale = scale;
                             cx.notify();
-                        },
-                    ))
+                        }),
+                    )
                 })),
         )
 }

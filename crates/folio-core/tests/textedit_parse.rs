@@ -819,3 +819,60 @@ fn winansi_edit_keeps_ascii_hyphen_as_0x2d() {
         .collect();
     assert!(!shown.contains(&0xAD), "0xAD written for '-'");
 }
+
+#[test]
+fn read_only_reason_explains_type3_and_form_spans() {
+    let doc = open(&type3_fixture());
+    let spans = doc.text_spans(0).unwrap();
+    let type3 = doc
+        .span_read_only_reason(&span_with(&spans, "abba").id)
+        .unwrap();
+    assert!(
+        type3
+            .as_deref()
+            .is_some_and(|reason| reason.contains("Type3")),
+        "{type3:?}"
+    );
+    assert_eq!(
+        doc.span_read_only_reason(&span_with(&spans, "Plain line").id)
+            .unwrap(),
+        None
+    );
+
+    let mut b = Builder::new("1.5");
+    let f1 = b.helvetica();
+    let form = b.stream(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 300.into(), 100.into()],
+            "Resources" => fonts(&[("F1", f1)]),
+        },
+        "BT /F1 14 Tf 10 20 Td (Inside the form) Tj ET",
+    );
+    let mut resources = fonts(&[("F1", f1)]);
+    resources.set("XObject", dictionary! { "Fm1" => form });
+    let page = b.page(
+        resources,
+        &["BT /F1 12 Tf 72 720 Td (Page body text) Tj ET q 1 0 0 1 100 400 cm /Fm1 Do Q"],
+    );
+    let doc = open(&save(b.finish(&[page])));
+    let spans = doc.text_spans(0).unwrap();
+    let form = doc
+        .span_read_only_reason(&span_with(&spans, "Inside the form").id)
+        .unwrap();
+    assert!(
+        form.as_deref()
+            .is_some_and(|reason| reason.contains("Form XObject")),
+        "{form:?}"
+    );
+    assert_eq!(
+        doc.span_read_only_reason(&span_with(&spans, "Page body text").id)
+            .unwrap(),
+        None
+    );
+    // A stale id is an error, not "editable".
+    let mut stale = span_with(&spans, "Page body text").id.clone();
+    stale.first_op_index += 99_999;
+    assert!(doc.span_read_only_reason(&stale).is_err());
+}

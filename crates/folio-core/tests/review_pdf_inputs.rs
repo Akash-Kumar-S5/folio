@@ -25,11 +25,14 @@ fn minimal_pdf() -> Vec<u8> {
         "Resources" => resources_id,
         "Contents" => content_id,
     });
-    pdf.objects.insert(pages_id, Object::Dictionary(dictionary! {
-        "Type" => "Pages",
-        "Kids" => vec![Object::Reference(page_id)],
-        "Count" => 1,
-    }));
+    pdf.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
     let catalog_id = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
     pdf.trailer.set("Root", catalog_id);
     pdf.trailer.set(
@@ -130,7 +133,10 @@ fn object_stream_pdf_can_be_edited_and_reloaded_by_lopdf() {
     assert!(decoded.operations.iter().any(|operation| {
         operation.operator == "Tj"
             && operation.operands.iter().any(|operand| {
-                operand.as_str().ok().is_some_and(|text| text == b"Input was edited")
+                operand
+                    .as_str()
+                    .ok()
+                    .is_some_and(|text| text == b"Input was edited")
             })
     }));
 }
@@ -146,7 +152,8 @@ fn empty_user_password_encrypted_pdf_opens_edits_and_reloads() {
         .find(|span| span.text == "Input resilience")
         .unwrap();
     document.edit_span(&span.id, "Encrypted edit").unwrap();
-    let path = std::env::temp_dir().join(format!("folio-review-encrypted-{}.pdf", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("folio-review-encrypted-{}.pdf", std::process::id()));
     document.save(&path).unwrap();
     let saved = std::fs::read(&path).unwrap();
     let _ = std::fs::remove_file(&path);
@@ -157,7 +164,10 @@ fn empty_user_password_encrypted_pdf_opens_edits_and_reloads() {
     assert!(decoded.operations.iter().any(|operation| {
         operation.operator == "Tj"
             && operation.operands.iter().any(|operand| {
-                operand.as_str().ok().is_some_and(|text| text == b"Encrypted edit")
+                operand
+                    .as_str()
+                    .ok()
+                    .is_some_and(|text| text == b"Encrypted edit")
             })
     }));
 }

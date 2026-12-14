@@ -1,15 +1,17 @@
 //! PDF editing workspace.
 mod canvas;
 mod overlay;
+mod preview;
+mod search;
 mod sidebar;
 mod signature;
 mod state;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod toolbar;
 
 use crate::app::FolioApp;
-use folio_core::textedit::{EditOptions, Paragraph, TextSpan};
+use folio_core::textedit::{EditOptions, EditOutcome, Paragraph, SpanId, TextSpan};
 use folio_core::{Annotation, Color, PdfDocument, PdfRect};
 use gpui::{
     Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
@@ -20,6 +22,7 @@ use gpui_component::{
     checkbox::Checkbox,
     input::{InputState, TextareaState},
 };
+pub use search::{SearchHighlight, SpanReplacement, SpanReplacementResult};
 use state::Tool;
 use std::{
     collections::{HashMap, VecDeque},
@@ -31,16 +34,32 @@ struct TextEdit {
     rect: PdfRect,
     font_size: f32,
     input: Entity<InputState>,
+    initial_text: String,
     span: Option<TextSpan>,
     paragraph: Option<ParagraphEdit>,
     fit_width: bool,
-    preview: Option<Result<String, String>>,
+    preview: Option<Result<EditOutcome, String>>,
+    preview_mode: bool,
+    preview_zoom: f32,
+    preview_image: Option<preview::PreviewImage>,
+    preview_task: Option<gpui::Task<()>>,
     _subscription: Option<Subscription>,
 }
 
 struct ParagraphEdit {
     paragraph: Paragraph,
     input: Entity<TextareaState>,
+}
+
+struct HoveredSpan {
+    span: TextSpan,
+    read_only_reason: Option<String>,
+}
+
+fn span_read_only_reason(document: &PdfDocument, id: &SpanId) -> Result<Option<String>, String> {
+    document
+        .span_read_only_reason(id)
+        .map_err(|error| error.to_string())
 }
 
 impl TextEdit {
@@ -80,6 +99,75 @@ enum History {
     },
 }
 
+const HISTORY_LIMIT: usize = 50;
+const HISTORY_BYTES_LIMIT: usize = 200 * 1024 * 1024;
+
+impl History {
+    fn allocated_bytes(&self) -> usize {
+        let (bytes, annotations) = match self {
+            Self::Annotations(annotations) => (0, annotations),
+            Self::Document {
+                bytes, annotations, ..
+            } => (bytes.capacity(), annotations),
+        };
+        annotations.iter().fold(
+            bytes.saturating_add(
+                annotations
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Annotation>()),
+            ),
+            |total, annotation| {
+                let extra = match annotation {
+                    Annotation::Text { text, .. } => text.capacity(),
+                    Annotation::Image { bytes, .. } => bytes.capacity(),
+                    Annotation::FormField { name, value, .. } => {
+                        name.capacity().saturating_add(value.capacity())
+                    }
+                    Annotation::Ink { strokes, .. } => strokes.iter().fold(
+                        strokes
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<Vec<(f32, f32)>>()),
+                        |sum, stroke| {
+                            sum.saturating_add(
+                                stroke
+                                    .capacity()
+                                    .saturating_mul(std::mem::size_of::<(f32, f32)>()),
+                            )
+                        },
+                    ),
+                    _ => 0,
+                };
+                total.saturating_add(extra)
+            },
+        )
+    }
+}
+
+fn trim_history(
+    undo: &mut Vec<History>,
+    redo: &mut Vec<History>,
+    entries: usize,
+    bytes: usize,
+) -> bool {
+    let mut trimmed = false;
+    while undo.len() + redo.len() > entries
+        || undo.iter().chain(redo.iter()).fold(0usize, |total, entry| {
+            total.saturating_add(entry.allocated_bytes())
+        }) > bytes
+    {
+        if !undo.is_empty() {
+            undo.remove(0);
+            trimmed = true;
+        } else if !redo.is_empty() {
+            redo.remove(0);
+            trimmed = true;
+        } else {
+            break;
+        }
+    }
+    trimmed
+}
+
 pub struct EditorView {
     app: WeakEntity<FolioApp>,
     path: PathBuf,
@@ -88,6 +176,7 @@ pub struct EditorView {
     annotations: Vec<Annotation>,
     undo: Vec<History>,
     redo: Vec<History>,
+    history_warning: Option<String>,
     selected: Option<usize>,
     tool: Tool,
     paragraph_mode: bool,
@@ -105,7 +194,10 @@ pub struct EditorView {
     focus: FocusHandle,
     gesture: Option<Gesture>,
     text_edit: Option<TextEdit>,
-    hovered_span: Option<TextSpan>,
+    hovered_span: Option<HoveredSpan>,
+    search_highlights: Vec<SearchHighlight>,
+    active_search_highlight: Option<usize>,
+    find_bar: Option<gpui::AnyView>,
     edit_badge: Option<String>,
     image_bytes: Option<Vec<u8>>,
     signature: Option<signature::SignatureDialog>,
@@ -119,6 +211,8 @@ impl EditorView {
             || self.text_edit.is_some()
             || self.signature.is_some()
             || self.pending_signature.is_some()
+            || self.gesture.is_some()
+            || self.image_bytes.is_some()
     }
 
     /// The current save destination. Observe this entity for path or dirty-state changes.
@@ -147,6 +241,7 @@ impl EditorView {
             annotations: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
+            history_warning: None,
             selected: None,
             tool: if sign_mode {
                 Tool::Sign
@@ -169,6 +264,9 @@ impl EditorView {
             gesture: None,
             text_edit: None,
             hovered_span: None,
+            search_highlights: Vec::new(),
+            active_search_highlight: None,
+            find_bar: None,
             edit_badge: None,
             image_bytes: None,
             signature: None,
@@ -181,22 +279,41 @@ impl EditorView {
     }
 
     fn checkpoint(&mut self) {
-        self.undo
-            .push(History::Annotations(self.annotations.clone()));
-        self.redo.clear();
+        self.record_history(History::Annotations(self.annotations.clone()));
         self.dirty = true;
     }
 
+    fn record_history(&mut self, history: History) {
+        self.redo.clear();
+        self.undo.push(history);
+        self.limit_history();
+    }
+
+    fn limit_history(&mut self) {
+        if trim_history(
+            &mut self.undo,
+            &mut self.redo,
+            HISTORY_LIMIT,
+            HISTORY_BYTES_LIMIT,
+        ) {
+            self.history_warning =
+                Some("Older undo/redo history was removed to limit memory use.".into());
+        }
+    }
+
     fn document_history(&self) -> Result<History, String> {
-        let doc = self.document.as_ref().ok_or("No document open")?;
-        let bytes = toolbar::with_temporary_pdf(|path| {
-            doc.save(path).map_err(|e| e.to_string())?;
-            std::fs::read(path).map_err(|e| e.to_string())
-        })?;
         Ok(History::Document {
-            bytes,
+            bytes: self.document_bytes()?,
             annotations: self.annotations.clone(),
             page: self.page,
+        })
+    }
+
+    fn document_bytes(&self) -> Result<Vec<u8>, String> {
+        let doc = self.document.as_ref().ok_or("No document open")?;
+        toolbar::with_temporary_pdf(|path| {
+            doc.save(path).map_err(|e| e.to_string())?;
+            std::fs::read(path).map_err(|e| e.to_string())
         })
     }
 
@@ -267,8 +384,11 @@ impl EditorView {
         } else {
             self.redo.push(inverse);
         }
+        self.limit_history();
         self.selected = None;
         self.hovered_span = None;
+        self.search_highlights.clear();
+        self.active_search_highlight = None;
         self.edit_badge = None;
         self.dirty = true;
     }
@@ -307,6 +427,9 @@ impl EditorView {
         } else if key == "escape" {
             self.selected = None;
             self.gesture = None;
+            if self.image_bytes.take().is_some() && self.tool == Tool::Image {
+                self.tool = Tool::Select;
+            }
         } else {
             return;
         }
@@ -336,6 +459,7 @@ impl Render for EditorView {
                     edit.preview.as_ref(),
                     edit.paragraph.is_some(),
                     edit.fit_width,
+                    edit.span.as_ref().unwrap(),
                 )
             });
         div()
@@ -375,6 +499,7 @@ impl Render for EditorView {
             }))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(toolbar)
+            .children(self.find_bar.clone())
             .child(properties)
             .when_some(self.error.clone(), |el, error| {
                 el.child(
@@ -384,6 +509,15 @@ impl Render for EditorView {
                         .bg(gpui::rgb(0xffe9e7))
                         .text_color(crate::theme::danger())
                         .child(error),
+                )
+            })
+            .when_some(self.history_warning.clone(), |el, warning| {
+                el.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .bg(crate::theme::surface_alt())
+                        .child(warning),
                 )
             })
             .when_some(editor, |el, editor| el.child(editor))
@@ -396,12 +530,21 @@ impl Render for EditorView {
                     .child(sidebar)
                     .child(canvas),
             )
-            .when_some(preview, |el, (preview, paragraph, fit_width)| {
+            .when_some(preview, |el, (preview, paragraph, fit_width, span)| {
                 let (message, failed) = match (preview, paragraph) {
                     (_, true) => ("Paragraph · Cmd+Enter to apply".into(), false),
-                    (Some(Ok(message)), false) => (format!("Preview: {message}"), false),
+                    (Some(Ok(_)), false) => ("Preview".into(), false),
                     (Some(Err(error)), false) => (format!("Preview unavailable: {error}"), true),
                     (None, false) => ("Editing original text".into(), false),
+                };
+                let badge = match preview {
+                    Some(Err(_)) => format!(
+                        "Font: {} {}pt — preview unavailable",
+                        span.font.base_font, span.size
+                    ),
+                    _ => {
+                        overlay::font_badge(span, preview.and_then(|preview| preview.as_ref().ok()))
+                    }
                 };
                 el.child(
                     div()
@@ -412,6 +555,11 @@ impl Render for EditorView {
                         .py_1()
                         .text_sm()
                         .bg(crate::theme::surface_alt())
+                        .child(
+                            div()
+                                .debug_selector(|| "editor-font-badge".into())
+                                .child(badge),
+                        )
                         .when(failed, |el| el.text_color(crate::theme::danger()))
                         .child(message)
                         .when(!paragraph, |el| {

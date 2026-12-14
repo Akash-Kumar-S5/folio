@@ -431,6 +431,61 @@ impl<'a> FontDecoder<'a> {
         }
         bytes.iter().map(|byte| char::from(*byte)).collect()
     }
+
+    /// Character → code bytes for every glyph this font can already draw.
+    /// Embedded fonts only offer codes with a real width (the glyph is in
+    /// the subset); non-embedded simple fonts offer their whole encoding.
+    pub(super) fn reverse_map(&self, embedded: bool) -> std::collections::HashMap<char, Vec<u8>> {
+        let mut map = std::collections::HashMap::new();
+        let present = |code: u32| {
+            if !embedded && !self.two_byte {
+                return true;
+            }
+            self.widths.get(&code).is_some_and(|width| *width > 0.0)
+        };
+        let mut add = |code: u32, bytes: Vec<u8>| {
+            let text = self.decode(&bytes);
+            let mut chars = text.chars();
+            if let (Some(character), None) = (chars.next(), chars.next())
+                && character != '\u{fffd}'
+                && present(code)
+            {
+                map.entry(character).or_insert(bytes);
+            }
+        };
+        if self.two_byte {
+            let mut codes: Vec<u32> = self.widths.keys().copied().collect();
+            codes.sort_unstable();
+            for code in codes {
+                add(code, vec![(code >> 8) as u8, code as u8]);
+            }
+        } else {
+            for code in 0u32..=255 {
+                add(code, vec![code as u8]);
+            }
+        }
+        map
+    }
+
+    /// Code for one character not found by `reverse_map`: for composite
+    /// fonts, the ToUnicode reverse lookup (glyphs whose width is /DW are
+    /// not listed in /W), accepted only if it decodes back to the character.
+    pub(super) fn encode_extra(&self, character: char) -> Option<Vec<u8>> {
+        if !self.two_byte {
+            return None;
+        }
+        let encoding = self.encoding.as_ref()?;
+        let mut buffer = [0u8; 4];
+        let bytes = encoding.string_to_bytes(character.encode_utf8(&mut buffer));
+        (bytes.len() == 2 && self.decode(&bytes).chars().eq(std::iter::once(character)))
+            .then_some(bytes)
+    }
+
+    /// Default space advance in thousandths of an em, for kerning in a
+    /// space the font has no glyph for.
+    pub(super) fn space_advance(&self) -> f32 {
+        250.0
+    }
 }
 
 fn parse_cid_widths(

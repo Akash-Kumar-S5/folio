@@ -380,6 +380,9 @@ fn default_edit_keeps_natural_width_and_existing_tz() {
         "default edit should keep natural width {natural:.2}, got {:.2}",
         edited.rect.w
     );
-    assert!((edited.rect.x - initial.rect.x).abs() <= 0.5, "left origin moved");
+    assert!(
+        (edited.rect.x - initial.rect.x).abs() <= 0.5,
+        "left origin moved"
+    );
     let _ = fs::remove_file(path);
 }
