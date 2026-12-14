@@ -13,7 +13,8 @@ use folio_core::textedit::TextSpan;
 use folio_core::{Annotation, Color, PdfDocument, PdfRect};
 use gpui::{
     Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    Render, ScrollHandle, Styled, WeakEntity, Window, div, prelude::FluentBuilder,
+    Render, ScrollHandle, Styled, Subscription, WeakEntity, Window, div, prelude::FluentBuilder,
+    px,
 };
 use gpui_component::input::InputState;
 use state::Tool;
@@ -28,6 +29,8 @@ struct TextEdit {
     font_size: f32,
     input: Entity<InputState>,
     span: Option<TextSpan>,
+    preview: Option<Result<String, String>>,
+    _subscription: Option<Subscription>,
 }
 
 enum Gesture {
@@ -283,6 +286,11 @@ impl Render for EditorView {
         let properties = self.properties(cx);
         let editor = self.text_editor(cx);
         let signature = self.signature_dialog(cx);
+        let preview = self
+            .text_edit
+            .as_ref()
+            .filter(|edit| edit.span.is_some())
+            .map(|edit| edit.preview.as_ref());
         div()
             .size_full()
             .relative()
@@ -320,16 +328,6 @@ impl Render for EditorView {
                 )
             })
             .when_some(editor, |el, editor| el.child(editor))
-            .when_some(self.edit_badge.clone(), |el, badge| {
-                el.child(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .text_sm()
-                        .bg(crate::theme::surface_alt())
-                        .child(badge),
-                )
-            })
             .child(
                 div()
                     .flex_1()
@@ -339,6 +337,38 @@ impl Render for EditorView {
                     .child(sidebar)
                     .child(canvas),
             )
+            .when_some(preview, |el, preview| {
+                let (message, failed) = match preview {
+                    Some(Ok(message)) => (format!("Preview: {message}"), false),
+                    Some(Err(error)) => (format!("Preview unavailable: {error}"), true),
+                    None => ("Editing original text".into(), false),
+                };
+                el.child(
+                    div()
+                        .absolute()
+                        .right(px(24.))
+                        .bottom(px(16.))
+                        .px_3()
+                        .py_1()
+                        .text_sm()
+                        .bg(crate::theme::surface_alt())
+                        .when(failed, |el| el.text_color(crate::theme::danger()))
+                        .child(message),
+                )
+            })
+            .when_some(self.edit_badge.clone(), |el, badge| {
+                el.child(
+                    div()
+                        .absolute()
+                        .right(px(24.))
+                        .bottom(px(16.))
+                        .px_3()
+                        .py_1()
+                        .text_sm()
+                        .bg(crate::theme::surface_alt())
+                        .child(badge),
+                )
+            })
             .when_some(signature, |el, signature| el.child(signature))
     }
 }

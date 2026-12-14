@@ -10,6 +10,23 @@ use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use image::{Frame, RgbaImage};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
+fn matching_family<'a>(family: &str, fonts: &'a [String]) -> Option<&'a str> {
+    let normalized = |name: &str| {
+        name.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    fonts
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(family))
+        .or_else(|| {
+            let family = normalized(family);
+            fonts.iter().find(|name| normalized(name) == family)
+        })
+        .map(String::as_str)
+}
+
 fn bitmap(page: RenderedPage) -> Result<Arc<RenderImage>, String> {
     let expected = (page.width as usize)
         .checked_mul(page.height as usize)
@@ -169,10 +186,8 @@ impl EditorView {
                         .top(px(edit.rect.y * zoom));
                     if let Some(span) = &edit.span {
                         let fonts = cx.text_system().all_font_names();
-                        let family = fonts
-                            .iter()
-                            .find(|name| name.eq_ignore_ascii_case(&span.font.family))
-                            .cloned()
+                        let family = matching_family(&span.font.family, &fonts)
+                            .map(str::to_owned)
                             .unwrap_or_else(|| {
                                 if span.font.monospace {
                                     "Menlo".into()
@@ -198,6 +213,7 @@ impl EditorView {
                                 gpui::FontWeight::NORMAL
                             })
                             .text_size(px(span.size * zoom))
+                            .line_height(px(edit.rect.h * zoom))
                             .text_color(super::overlay::color(span.color))
                             .when(span.font.italic, |input| input.italic());
                     } else {
@@ -298,6 +314,17 @@ impl EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn matches_postscript_family_spacing() {
+        let fonts = vec!["Helvetica Neue".into(), "Helvetica".into()];
+        assert_eq!(
+            matching_family("HelveticaNeue", &fonts),
+            Some("Helvetica Neue")
+        );
+        assert_eq!(matching_family("Helvetica", &fonts), Some("Helvetica"));
+        assert_eq!(matching_family("Missing", &fonts), None);
+    }
+
     #[test]
     fn converts_rgba_to_bgra() {
         let image = bitmap(RenderedPage {

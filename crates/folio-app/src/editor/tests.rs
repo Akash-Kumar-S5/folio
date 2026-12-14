@@ -218,7 +218,16 @@ fn check_original_font_edit(cx: &mut TestAppContext, zoom: f32) {
             edit.input.read(cx).value(),
             edit.span.as_ref().unwrap().text
         );
+        let line_height = edit.input.read(cx).line_height().unwrap();
+        assert!(
+            (f32::from(line_height) - span.rect.h * zoom).abs() < 1.,
+            "line height {line_height:?} at zoom {zoom}"
+        );
     });
+    let bounds = cx.debug_bounds("editor-text-input").unwrap();
+    let expected = page_point(&editor, cx, span.rect.x, span.rect.y);
+    assert!((f32::from(bounds.left() - expected.x)).abs() < 1.);
+    assert!((f32::from(bounds.top() - expected.y)).abs() < 1.);
     cx.simulate_keystrokes("escape");
     draw(cx);
     cx.update(|_, cx| assert!(editor.read(cx).text_edit.is_none()));
@@ -230,6 +239,21 @@ fn check_original_font_edit(cx: &mut TestAppContext, zoom: f32) {
     cx.update(|_, cx| {
         let edit = editor.read(cx).text_edit.as_ref().expect("span editor");
         assert_eq!(edit.input.read(cx).value(), replacement);
+        assert_eq!(
+            edit.preview.as_ref().unwrap().as_deref(),
+            Ok("Original font")
+        );
+        assert!(
+            editor
+                .read(cx)
+                .document
+                .as_ref()
+                .unwrap()
+                .text_spans(0)
+                .unwrap()
+                .iter()
+                .any(|s| s.text == span.text)
+        );
     });
     cx.simulate_keystrokes("enter");
     draw(cx);
@@ -292,4 +316,95 @@ fn original_font_edit_commit_cancel_undo_and_save(cx: &mut TestAppContext) {
 #[gpui::test]
 fn original_font_edit_at_double_zoom(cx: &mut TestAppContext) {
     check_original_font_edit(cx, 2.);
+}
+
+#[gpui::test]
+fn inline_text_selection_and_keyboard_navigation(cx: &mut TestAppContext) {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fonts/quartz-mixed.pdf");
+    let (editor, cx) = mount_file(cx, 1., path);
+    let span = cx.update(|_, cx| {
+        editor
+            .read(cx)
+            .document
+            .as_ref()
+            .unwrap()
+            .text_spans(0)
+            .unwrap()[1]
+            .clone()
+    });
+    let position = page_point(
+        &editor,
+        cx,
+        span.rect.x + 5.,
+        span.rect.y + span.rect.h / 2.,
+    );
+    click_at(cx, position);
+    let input = cx.update(|_, cx| editor.read(cx).text_edit.as_ref().unwrap().input.clone());
+    let input_bounds = cx.update(|_, cx| input.read(cx).input_bounds());
+    let word_position = point(input_bounds.left() + px(12.), input_bounds.center().y);
+    cx.simulate_mouse_move(word_position, None, Modifiers::none());
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: word_position,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        button: MouseButton::Left,
+        position: word_position,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+    });
+    cx.update(|_, cx| {
+        let state = input.read(cx);
+        assert_eq!(&state.value()[state.selected_range()], "Regular");
+    });
+    cx.simulate_keystrokes("end left shift-left");
+    cx.update(|_, cx| {
+        let state = input.read(cx);
+        assert_eq!(
+            state.selected_range(),
+            span.text.len() - 2..span.text.len() - 1
+        );
+    });
+    cx.simulate_keystrokes("home right");
+    cx.update(|_, cx| assert_eq!(input.read(cx).selected_range(), 1..1));
+    cx.simulate_keystrokes("cmd-a");
+    cx.update(|_, cx| assert_eq!(input.read(cx).selected_range(), 0..span.text.len()));
+    cx.simulate_keystrokes("backspace");
+    cx.update(|_, cx| {
+        assert!(
+            editor
+                .read(cx)
+                .text_edit
+                .as_ref()
+                .unwrap()
+                .preview
+                .as_ref()
+                .unwrap()
+                .is_err()
+        );
+    });
+    cx.simulate_input("G");
+    cx.update(|_, cx| {
+        assert!(
+            editor
+                .read(cx)
+                .text_edit
+                .as_ref()
+                .unwrap()
+                .preview
+                .as_ref()
+                .unwrap()
+                .is_ok()
+        );
+    });
+    cx.simulate_keystrokes("cmd-z");
+    cx.update(|_, cx| assert_ne!(input.read(cx).value(), "G"));
+    cx.simulate_keystrokes("cmd-shift-z");
+    cx.update(|_, cx| assert_eq!(input.read(cx).value(), "G"));
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, cx| assert!(editor.read(cx).text_edit.is_none()));
 }

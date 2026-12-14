@@ -8,8 +8,36 @@ use gpui::{
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
-    input::InputState,
+    input::{InputEvent, InputState},
 };
+
+fn outcome_label(outcome: &folio_core::textedit::EditOutcome) -> String {
+    if outcome.font_preserved {
+        "Original font".into()
+    } else {
+        format!(
+            "Substituted: {} for {}",
+            outcome.substitute_font.as_deref().unwrap_or("unknown font"),
+            outcome.substituted_chars.iter().collect::<String>()
+        )
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn reports_substitute_font_and_characters() {
+        let outcome = folio_core::textedit::EditOutcome {
+            font_preserved: false,
+            resubset: false,
+            substituted_chars: vec!['€', '—'],
+            substitute_font: Some("Helvetica".into()),
+        };
+        assert_eq!(outcome_label(&outcome), "Substituted: Helvetica for €—");
+    }
+}
 
 pub(super) fn color(c: Color) -> gpui::Rgba {
     rgba(((c.r as u32) << 24) | ((c.g as u32) << 16) | ((c.b as u32) << 8) | c.a as u32)
@@ -369,6 +397,32 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
+        let subscription = span.as_ref().map(|_| {
+            cx.subscribe(&input, |this, source, event: &InputEvent, cx| {
+                if !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let Some(edit) = this.text_edit.as_ref() else {
+                    return;
+                };
+                if edit.input != source {
+                    return;
+                }
+                let Some(span) = &edit.span else {
+                    return;
+                };
+                let text = source.read(cx).value().to_string();
+                let preview = this
+                    .document
+                    .as_ref()
+                    .expect("text edit requires a document")
+                    .preview_edit(&span.id, &text)
+                    .map(|outcome| outcome_label(&outcome))
+                    .map_err(|error| error.to_string());
+                this.text_edit.as_mut().unwrap().preview = Some(preview);
+                cx.notify();
+            })
+        });
         input.update(cx, |input, cx| input.focus(window, cx));
         self.text_edit = Some(TextEdit {
             page,
@@ -376,6 +430,8 @@ impl EditorView {
             font_size,
             input,
             span,
+            preview: None,
+            _subscription: subscription,
         });
         cx.on_next_frame(window, |this, window, cx| {
             if let Some(edit) = &this.text_edit {
@@ -535,15 +591,7 @@ impl EditorView {
                 self.cached_scales.clear();
                 self.dirty = true;
                 self.error = None;
-                self.edit_badge = Some(if outcome.font_preserved {
-                    "Original font".into()
-                } else {
-                    format!(
-                        "Substituted: {} for {}",
-                        outcome.substitute_font.as_deref().unwrap_or("unknown font"),
-                        outcome.substituted_chars.iter().collect::<String>()
-                    )
-                });
+                self.edit_badge = Some(outcome_label(&outcome));
                 self.text_edit = None;
                 self.focus.focus(window, cx);
             }

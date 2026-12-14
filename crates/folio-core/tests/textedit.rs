@@ -200,6 +200,34 @@ fn font_fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+fn wide_font_fixture(source: &PathBuf, name: &str) -> PathBuf {
+    let mut pdf = lopdf::Document::load(source).unwrap();
+    let page_id = *pdf.get_pages().values().next().unwrap();
+    pdf.get_object_mut(page_id)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set(
+            "MediaBox",
+            lopdf::Object::Array(vec![
+                lopdf::Object::Integer(0),
+                lopdf::Object::Integer(0),
+                lopdf::Object::Integer(2400),
+                lopdf::Object::Integer(792),
+            ]),
+        );
+    let path = scratch(name);
+    pdf.save(&path).unwrap();
+    path
+}
+
+fn all_ascii_and_mac_roman_symbols() -> String {
+    let mut ascii = (0x21u8..=0x7e).map(char::from).collect::<Vec<_>>();
+    ascii.insert(ascii.len() / 2, ' ');
+    ascii.extend(['‘', '’', '“', '”', '–', '—', '€']);
+    ascii.into_iter().collect()
+}
+
 #[test]
 fn standard_14_winansi_edit_keeps_font_resource_and_other_lines() {
     let mut document = PdfDocument::open(&font_fixture("std14-helvetica.pdf")).unwrap();
@@ -377,4 +405,68 @@ fn font_metadata_covers_weight_slant_color_and_standard14() {
             .iter()
             .all(|span| span.font.kind == FontKind::Std14 && !span.font.embedded)
     );
+}
+
+#[test]
+fn printable_ascii_and_mac_roman_symbols_render_in_every_corpus_font() {
+    let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fonts");
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let checker = workspace.join("scripts/editcheck.swift");
+    let replacement = all_ascii_and_mac_roman_symbols();
+    let mut edit_index = 0;
+
+    for file in [
+        "quartz-mixed.pdf",
+        "type0-identity.pdf",
+        "std14-helvetica.pdf",
+        "rotated-90.pdf",
+        "multiline-paragraph.pdf",
+    ] {
+        let wide_input = wide_font_fixture(&corpus.join(file), &format!("wide-{file}"));
+        let document = PdfDocument::open(&wide_input).unwrap();
+        let spans = document.text_spans(0).unwrap();
+        let mut resources = std::collections::HashSet::new();
+        let selected = spans
+            .into_iter()
+            .filter(|span| resources.insert(span.font.resource.clone()))
+            .collect::<Vec<_>>();
+
+        for span in selected {
+            let mut edited = PdfDocument::open(&wide_input).unwrap();
+            let before = edited.page_text(0).unwrap();
+            let outcome = edited.edit_span(&span.id, &replacement).unwrap();
+            assert!(
+                outcome.font_preserved,
+                "{file} {}: {outcome:?}",
+                span.font.resource
+            );
+            assert_eq!(
+                edited.page_text(0).unwrap(),
+                before.replacen(&span.text, &replacement, 1),
+                "{file} {}",
+                span.font.resource
+            );
+
+            let output = scratch(&format!("ascii-font-{edit_index}.pdf"));
+            edited.save(&output).unwrap();
+            let check = std::process::Command::new("swift")
+                .arg(&checker)
+                .arg(&wide_input)
+                .arg(&output)
+                .arg("0")
+                .arg(&span.text)
+                .arg(&replacement)
+                .current_dir(&workspace)
+                .output()
+                .unwrap_or_else(|error| panic!("could not run PDF glyph checker: {error}"));
+            assert!(
+                check.status.success(),
+                "{file} {} checker failed:\n{}{}",
+                span.font.resource,
+                String::from_utf8_lossy(&check.stdout),
+                String::from_utf8_lossy(&check.stderr)
+            );
+            edit_index += 1;
+        }
+    }
 }
