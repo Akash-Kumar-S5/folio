@@ -80,3 +80,14 @@ scripts/bundle.sh debug    # builds debug target/Folio.app
 - **PowerPoint & Excel to PDF**: Requires **LibreOffice** (`soffice` on `PATH` or installed at `/Applications/LibreOffice.app`). Without LibreOffice, those tools surface an `Unsupported` error hinting to install it.
 - **Word / Text to PDF**: Uses macOS `textutil` and `cupsfilter`.
 - **PDF to Word**: Exports extracted text flow into `.docx` paragraphs (with page breaks between pages); complex multi-column layouts and embedded graphics are not preserved.
+
+## Install
+
+Download `Folio.dmg` from the [latest release](https://github.com/Akash-Kumar-S5/folio/releases/latest), open it and drag Folio into Applications.
+The app is ad-hoc signed, not notarized: on first launch right-click Folio → Open (or allow it in System Settings → Privacy & Security).
+
+Build from source with `scripts/release.sh` (needs Rust and Xcode command-line tools on macOS).
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).
