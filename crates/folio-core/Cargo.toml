@@ -1,0 +1,10 @@
+[package]
+name = "folio-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+thiserror = "2"
+image.workspace = true
+# Lane CORE may add more deps here (objc2, objc2-pdf-kit, objc2-foundation, objc2-app-kit,
+# objc2-core-graphics, lopdf, docx-rs, ...). Record additions in TASKS.md.
