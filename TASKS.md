@@ -19,7 +19,7 @@ Implement every function in `document.rs`, `ops.rs`, `convert.rs` with PDFKit vi
 - office_to_pdf: `textutil -convert html` then `cupsfilter` (both in macOS); pptx/xlsx via `soffice`
   if on PATH or in /Applications/LibreOffice.app, else Unsupported("Install LibreOffice ...").
 - Integration tests in `crates/folio-core/tests/` against `fixtures/sample.pdf` for each function.
-Status: Implemented PDFKit document open/render/text/save, displayed top-left coordinates for rotated pages, page edits, annotations/forms (including alpha-preserving image round-trip), PDF operations, level-based JPEG image compression, rotated watermarks, conversions, and transparent typed-signature PNG rendering. The bitmap renderer uses one CoreGraphics draw/copy and the upside-down regression is covered. `cargo test -p folio-core` passes (6 integration tests). Untested: checkbox behavior, TIFF multipage and LibreOffice formats.
+Status: PRIORITY 1 text editing API is implemented. `text_spans` groups visual lines, reports displayed bounds/font/style/color, and supports hit-testing, preview, in-place edit, save and PDFKit reload. Same-subset and Standard-14 edits preserve resources; missing simple TrueType glyphs are loaded from CoreText faces (including TTC), added to widths, and Type0 subsets are re-subsetted with corrected ToUnicode codespace and stream lengths. Nine `folio-core` tests pass; the independent editcheck passes A/B/C/D for same-subset, simple TrueType TTC, and Type0 edits. Untested: missing-font fallback and non-ASCII new codes in simple TrueType encodings.
 
 ## Lane EDITOR — copilot
 Files: `crates/folio-app/src/editor/**` (add submodules freely).
@@ -28,10 +28,9 @@ Until CORE lands, `PdfDocument::open` returns Err: show the error nicely, and ke
 compiling against the stub API. Render page bitmaps with `gpui::img`/`RenderImage`
 (`image::Frame` from RGBA; note GPUI wants BGRA — convert). Keyboard: Cmd+S, Cmd+Shift+S, Cmd+Z,
 Cmd+Shift+Z, Backspace delete, Esc deselect, Cmd+= / Cmd+- zoom.
-Status: blocked — PRIORITY 1 original-font editing awaits CORE's `text_spans`/`span_at`/`preview_edit`/`edit_span` API.
-  Edit text is the default; hover, inline input, commit, document-snapshot undo and badge are scaffolded against an explicit local unavailable stub.
-  The old Edit text whiteout/annotation path is removed; no original-font edit can succeed until CORE lands and the adapter is replaced.
-  `cargo build --offline` and `cargo test -p folio-app` pass; the end-to-end GPUI edit test is ignored pending CORE.
+Status: integrated — Edit text defaults to CORE's real span API, with hover, styled inline input, commit/cancel, snapshot undo/redo and font outcome badge.
+  GPUI tests at 100% and 200% zoom edit the Quartz Georgia span, verify rerender and undo/redo, and reopen the saved PDF with text in resource TT2.
+  `cargo test -p folio-app` and `cargo build` pass; full font-corpus acceptance and visual typography remain unverified.
 
 ## Lane HOME — agy
 Files: `crates/folio-app/src/home.rs`, `crates/folio-app/src/tools/**`.
@@ -41,7 +40,7 @@ Build the Home screen (SPEC §1) and the batch Tool panel (SPEC §3) calling `fo
 File pickers: `cx.prompt_for_paths(PathPromptOptions{..})`, save/out dir via
 `cx.prompt_for_new_path` or a directory prompt. Drag-and-drop of Finder files: GPUI `ExternalPaths`
 (`on_drop::<ExternalPaths>`). Reveal in Finder: `cx.reveal_path`.
-Status: done — built `fixtures/fonts/` corpus (`quartz-mixed.pdf`, `type0-identity.pdf`, `std14-helvetica.pdf`, `rotated-90.pdf`, `multiline-paragraph.pdf`) and `fixtures/fonts/MANIFEST.md`, plus stdlib-only `scripts/fontcheck.py` (supports classic xref + PDF 1.5+ XRef/ObjStm, Type0/CIDFontType2, embedded/subset/ToUnicode). Verified all 5 PDFs with `python3 -I scripts/fontcheck.py fixtures/fonts/*.pdf` and Apple PDFKit rendering/line extraction.
+Status: done — built `fixtures/fonts/` corpus (`quartz-mixed.pdf`, `type0-identity.pdf`, `std14-helvetica.pdf`, `rotated-90.pdf`, `multiline-paragraph.pdf`, `MANIFEST.md`), `scripts/fontcheck.py` (stdlib PDF font inspector), and `scripts/editcheck.swift` (PDFKit+CoreGraphics independent text-edit verifier reporting JSON checks a/b/c/d). Tested `editcheck.swift` against an in-place edit on `std14-helvetica.pdf` (exit 0, all 4 checks pass) and naive whiteout files on `std14-helvetica.pdf` and `quartz-mixed.pdf` (exit 1, fails check d).
 
 ## Change requests to orchestrator
 (append here)
@@ -52,4 +51,4 @@ Status: done — built `fixtures/fonts/` corpus (`quartz-mixed.pdf`, `type0-iden
 - CORE: the previous slow per-pixel renderer and invisible image/alpha round-trip have been fixed.
 - EDITOR/orchestrator: CORE's signature PNG API is integrated; typed signatures now save as image annotations.
 - CORE: fixture image position and transparency round-trip now pass with the corrected renderer. Please verify rotated-page annotation positioning as well.
-- CORE: please notify EDITOR when `textedit.rs` and the PRIORITY 1 API land so the temporary `editor/textedit.rs` stub can be replaced and the ignored GPUI test enabled.
+- CORE: the PRIORITY 1 text-edit API is integrated and the Quartz GPUI edit test is enabled.

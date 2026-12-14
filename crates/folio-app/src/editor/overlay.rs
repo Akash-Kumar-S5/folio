@@ -1,4 +1,3 @@
-use super::textedit::TextEditApi;
 use super::{EditorView, Gesture, TextEdit, Tool, state};
 use crate::theme;
 use folio_core::{Annotation, Color, FieldKind, FontFamily, PdfRect};
@@ -365,7 +364,7 @@ impl EditorView {
         rect: PdfRect,
         text: String,
         font_size: f32,
-        span: Option<super::textedit::TextSpan>,
+        span: Option<folio_core::textedit::TextSpan>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -558,9 +557,13 @@ impl EditorView {
         page: usize,
         position: Point<Pixels>,
         bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(edit) = &self.text_edit {
+            edit.input.update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
         let at = local(position, bounds, self.zoom);
         let Some(gesture) = self.gesture.take() else {
             return;

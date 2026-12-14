@@ -22,12 +22,20 @@ fn fixture() -> PathBuf {
 }
 
 fn mount(cx: &mut TestAppContext, zoom: f32) -> (Entity<EditorView>, &mut VisualTestContext) {
+    mount_file(cx, zoom, fixture())
+}
+
+fn mount_file(
+    cx: &mut TestAppContext,
+    zoom: f32,
+    path: PathBuf,
+) -> (Entity<EditorView>, &mut VisualTestContext) {
     cx.update(gpui_component::init);
     let editor_slot = Rc::new(RefCell::new(None));
     let slot = editor_slot.clone();
     let (_, cx) = cx.add_window_view(move |window, cx| {
         let app = cx.new(|cx| FolioApp::new(window, cx));
-        let editor = cx.new(|cx| EditorView::new(app.downgrade(), fixture(), false, window, cx));
+        let editor = cx.new(|cx| EditorView::new(app.downgrade(), path, false, window, cx));
         *slot.borrow_mut() = Some(editor.clone());
         let host = cx.new(|_| TestHost { _app: app, editor });
         gpui_component::Root::new(host, window, cx)
@@ -179,42 +187,26 @@ fn drag_tools_at_200_percent(cx: &mut TestAppContext) {
     check_drag_tools(cx, 2.);
 }
 
-#[gpui::test]
-fn unavailable_text_engine_is_reported(cx: &mut TestAppContext) {
-    let (editor, cx) = mount(cx, 1.);
-    cx.update(|_, cx| assert_eq!(editor.read(cx).tool, Tool::EditText));
-    let position = page_point(&editor, cx, 50., 70.);
-    click_at(cx, position);
-    cx.update(|_, cx| {
-        let editor = editor.read(cx);
-        assert!(editor.text_edit.is_none());
-        assert!(
-            editor
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("waiting for the PDF engine"))
-        );
-        assert!(editor.annotations.is_empty());
-    });
-}
-
-#[gpui::test]
-#[ignore = "Waiting for CORE's original-font text-edit API"]
-fn original_font_edit_commit_cancel_undo_and_save(cx: &mut TestAppContext) {
-    let (editor, cx) = mount(cx, 1.);
-    let run = cx.update(|_, cx| {
+fn check_original_font_edit(cx: &mut TestAppContext, zoom: f32) {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fonts/quartz-mixed.pdf");
+    let (editor, cx) = mount_file(cx, zoom, path);
+    let span = cx.update(|_, cx| {
         let editor = editor.read(cx);
         assert_eq!(editor.tool, Tool::EditText);
-        let runs = editor.document.as_ref().unwrap().text_runs(0).unwrap();
-        runs.into_iter()
-            .find(|run| run.text.to_lowercase().contains("invoice number"))
-            .expect("fixture must contain Invoice number")
+        let spans = editor.document.as_ref().unwrap().text_spans(0).unwrap();
+        let span = spans[1].clone();
+        assert_eq!(span.font.resource, "TT2");
+        assert_eq!(span.text, "Regular Georgia serif line for editing.");
+        span
     });
+    let scale = (zoom * 2.).to_bits();
+    let original_image = cx.update(|_, cx| editor.read(cx).cache[&(0, scale)].clone());
     let position = page_point(
         &editor,
         cx,
-        run.rect.x + run.rect.w / 2.,
-        run.rect.y + run.rect.h / 2.,
+        span.rect.x + span.rect.w / 2.,
+        span.rect.y + span.rect.h / 2.,
     );
     cx.simulate_mouse_move(position, None, Modifiers::none());
     draw(cx);
@@ -233,23 +225,29 @@ fn original_font_edit_commit_cancel_undo_and_save(cx: &mut TestAppContext) {
 
     click_at(cx, position);
     cx.simulate_keystrokes("cmd-a");
-    cx.simulate_input("Updated invoice");
+    let replacement = "Georgia serif line for editing.";
+    cx.simulate_input(replacement);
+    cx.update(|_, cx| {
+        let edit = editor.read(cx).text_edit.as_ref().expect("span editor");
+        assert_eq!(edit.input.read(cx).value(), replacement);
+    });
     cx.simulate_keystrokes("enter");
     draw(cx);
     cx.update(|_, cx| {
         let editor = editor.read(cx);
         assert!(editor.text_edit.is_none(), "{:?}", editor.error);
         assert!(editor.annotations.is_empty());
+        let edited = editor.document.as_ref().unwrap().text_spans(0).unwrap();
         assert!(
-            editor
-                .document
-                .as_ref()
-                .unwrap()
-                .page_text(0)
-                .unwrap()
-                .contains("Updated invoice")
+            edited
+                .iter()
+                .any(|s| s.text == replacement && s.font.resource == "TT2"),
+            "{edited:?}"
         );
-        assert!(editor.edit_badge.is_some());
+        let image = &editor.cache[&(0, scale)];
+        assert!(!std::sync::Arc::ptr_eq(&original_image, image));
+        assert_ne!(original_image.as_bytes(0), image.as_bytes(0));
+        assert_eq!(editor.edit_badge.as_deref(), Some("Original font"));
     });
     cx.simulate_keystrokes("cmd-z");
     draw(cx);
@@ -260,9 +258,10 @@ fn original_font_edit_commit_cancel_undo_and_save(cx: &mut TestAppContext) {
                 .document
                 .as_ref()
                 .unwrap()
-                .page_text(0)
+                .text_spans(0)
                 .unwrap()
-                .contains(&run.text)
+                .iter()
+                .any(|s| s.text == span.text && s.font.resource == "TT2")
         );
     });
     cx.simulate_keystrokes("cmd-shift-z");
@@ -273,13 +272,24 @@ fn original_font_edit_commit_cancel_undo_and_save(cx: &mut TestAppContext) {
         draw(cx);
         let reopened = PdfDocument::open(path).map_err(|error| error.to_string())?;
         if !reopened
-            .page_text(0)
+            .text_spans(0)
             .map_err(|error| error.to_string())?
-            .contains("Updated invoice")
+            .iter()
+            .any(|s| s.text == replacement && s.font.resource == "TT2")
         {
             return Err("Saved PDF did not contain edited text".into());
         }
         Ok(())
     })
     .unwrap();
+}
+
+#[gpui::test]
+fn original_font_edit_commit_cancel_undo_and_save(cx: &mut TestAppContext) {
+    check_original_font_edit(cx, 1.);
+}
+
+#[gpui::test]
+fn original_font_edit_at_double_zoom(cx: &mut TestAppContext) {
+    check_original_font_edit(cx, 2.);
 }

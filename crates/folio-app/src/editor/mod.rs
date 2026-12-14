@@ -6,10 +6,10 @@ mod signature;
 mod state;
 #[cfg(test)]
 mod tests;
-mod textedit;
 mod toolbar;
 
 use crate::app::FolioApp;
+use folio_core::textedit::TextSpan;
 use folio_core::{Annotation, Color, PdfDocument, PdfRect};
 use gpui::{
     Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
@@ -27,7 +27,7 @@ struct TextEdit {
     rect: PdfRect,
     font_size: f32,
     input: Entity<InputState>,
-    span: Option<textedit::TextSpan>,
+    span: Option<TextSpan>,
 }
 
 enum Gesture {
@@ -79,7 +79,7 @@ pub struct EditorView {
     focus: FocusHandle,
     gesture: Option<Gesture>,
     text_edit: Option<TextEdit>,
-    hovered_span: Option<textedit::TextSpan>,
+    hovered_span: Option<TextSpan>,
     edit_badge: Option<String>,
     image_bytes: Option<Vec<u8>>,
     signature: Option<signature::SignatureDialog>,

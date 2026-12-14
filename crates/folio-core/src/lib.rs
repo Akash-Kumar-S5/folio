@@ -6,6 +6,7 @@ pub mod convert;
 pub mod document;
 pub mod model;
 pub mod ops;
+pub mod textedit;
 
 pub use document::PdfDocument;
 pub use model::*;

@@ -25,6 +25,9 @@ use objc2_pdf_kit::{
 
 pub struct PdfDocument {
     path: Option<PathBuf>,
+    /// Original PDF bytes used by content-stream editing before PDFKit rewrites them.
+    textedit_source: Vec<u8>,
+    textedit_source_is_edited: bool,
     #[cfg(target_os = "macos")]
     native: Retained<NativePdfDocument>,
     #[cfg(not(target_os = "macos"))]
@@ -292,39 +295,48 @@ fn pdf_page_geometry(
 }
 
 impl PdfDocument {
-    pub(crate) fn current_pdf_bytes(&self) -> Result<Vec<u8>> {
+    pub(crate) fn textedit_source_bytes(&self) -> Vec<u8> {
+        self.textedit_source.clone()
+    }
+
+    fn refresh_textedit_source(&mut self) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
-            let data = unsafe { self.native.dataRepresentation() }
-                .ok_or_else(|| FolioError::Other("PDFKit could not serialize the document".into()))?;
-            Ok(data.to_vec())
+            let data = unsafe { self.native.dataRepresentation() }.ok_or_else(native_error)?;
+            self.textedit_source = data.to_vec();
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Ok(self.bytes.clone())
+            self.textedit_source = self.bytes.clone();
         }
+        self.textedit_source_is_edited = false;
+        Ok(())
     }
 
     pub(crate) fn reload_from_pdf_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
             let data = NSData::with_bytes(bytes);
-            self.native = unsafe {
-                NativePdfDocument::initWithData(NativePdfDocument::alloc(), &data)
-            }
-            .ok_or_else(|| FolioError::Other("PDFKit could not reload edited PDF data".into()))?;
+            self.native =
+                unsafe { NativePdfDocument::initWithData(NativePdfDocument::alloc(), &data) }
+                    .ok_or_else(|| {
+                        FolioError::Other("PDFKit could not reload edited PDF data".into())
+                    })?;
         }
         #[cfg(not(target_os = "macos"))]
         {
             lopdf::Document::load_mem(bytes).map_err(|e| FolioError::Other(e.to_string()))?;
             self.bytes = bytes.to_vec();
         }
+        self.textedit_source = bytes.to_vec();
+        self.textedit_source_is_edited = true;
         Ok(())
     }
 
     pub fn open(path: &Path) -> Result<Self> {
         #[cfg(target_os = "macos")]
         {
+            let source = std::fs::read(path).map_err(|_| FolioError::Open(path.to_path_buf()))?;
             let url =
                 unsafe { NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())) };
             let native =
@@ -332,6 +344,8 @@ impl PdfDocument {
                     .ok_or_else(|| FolioError::Open(path.to_path_buf()))?;
             Ok(Self {
                 path: Some(path.to_path_buf()),
+                textedit_source: source,
+                textedit_source_is_edited: false,
                 native,
             })
         }
@@ -340,6 +354,8 @@ impl PdfDocument {
             let bytes = std::fs::read(path).map_err(|_| FolioError::Open(path.to_path_buf()))?;
             Ok(Self {
                 path: Some(path.to_path_buf()),
+                textedit_source: bytes.clone(),
+                textedit_source_is_edited: false,
                 bytes,
             })
         }
@@ -351,13 +367,20 @@ impl PdfDocument {
             let native =
                 unsafe { NativePdfDocument::initWithData(NativePdfDocument::alloc(), &data) }
                     .ok_or_else(|| FolioError::Other("invalid PDF data".into()))?;
-            Ok(Self { path: None, native })
+            Ok(Self {
+                path: None,
+                textedit_source: bytes.to_vec(),
+                textedit_source_is_edited: false,
+                native,
+            })
         }
         #[cfg(not(target_os = "macos"))]
         {
             lopdf::Document::load_mem(bytes).map_err(|e| FolioError::Other(e.to_string()))?;
             Ok(Self {
                 path: None,
+                textedit_source: bytes.to_vec(),
+                textedit_source_is_edited: false,
                 bytes: bytes.to_vec(),
             })
         }
@@ -575,6 +598,7 @@ impl PdfDocument {
                 .ok_or(FolioError::PageOutOfRange(page))?;
             let v = (unsafe { p.rotation() } as i32 + degrees).rem_euclid(360);
             unsafe { p.setRotation(v as _) };
+            self.refresh_textedit_source()?;
             Ok(())
         }
         #[cfg(not(target_os = "macos"))]
@@ -598,6 +622,7 @@ impl PdfDocument {
         #[cfg(target_os = "macos")]
         {
             unsafe { self.native.removePageAtIndex(page as _) };
+            self.refresh_textedit_source()?;
             Ok(())
         }
         #[cfg(not(target_os = "macos"))]
@@ -622,6 +647,7 @@ impl PdfDocument {
                 self.native.removePageAtIndex(from as _);
                 self.native.insertPage_atIndex(&p, to as _)
             };
+            self.refresh_textedit_source()?;
             Ok(())
         }
         #[cfg(not(target_os = "macos"))]
@@ -656,6 +682,7 @@ impl PdfDocument {
                 );
                 self.native.insertPage_atIndex(&p, at as _)
             };
+            self.refresh_textedit_source()?;
             Ok(())
         }
         #[cfg(not(target_os = "macos"))]
@@ -711,6 +738,7 @@ impl PdfDocument {
                         unsafe {
                             annotation.setWidgetStringValue(Some(&NSString::from_str(value)))
                         };
+                        self.refresh_textedit_source()?;
                         return Ok(());
                     }
                 }
@@ -1022,6 +1050,7 @@ impl PdfDocument {
                     unsafe { NativePdfDocument::initWithData(NativePdfDocument::alloc(), &data) }
                         .ok_or_else(native_error)?;
             }
+            self.refresh_textedit_source()?;
             Ok(())
         }
         #[cfg(not(target_os = "macos"))]
@@ -1035,6 +1064,9 @@ impl PdfDocument {
     pub fn save(&self, path: &Path) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
+            if self.textedit_source_is_edited {
+                return std::fs::write(path, &self.textedit_source).map_err(FolioError::Io);
+            }
             let ok = unsafe {
                 self.native
                     .writeToFile(&NSString::from_str(&path.to_string_lossy()))
